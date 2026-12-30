@@ -31,7 +31,8 @@ services:
     networks:
       - payment-network
     healthcheck:
-      test: [ "CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping" ]
+      # redis-cli exits 0 even when the login is rejected, so check for the reply itself
+      test: [ "CMD-SHELL", "redis-cli -a '${REDIS_PASSWORD}' ping | grep -q PONG" ]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -47,7 +48,8 @@ services:
     networks:
       - payment-network
     healthcheck:
-      test: [ "CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping" ]
+      # redis-cli exits 0 even when the login is rejected, so check for the reply itself
+      test: [ "CMD-SHELL", "redis-cli -a '${GATEWAY_REDIS_PASSWORD}' ping | grep -q PONG" ]
       interval: 5s
       timeout: 3s
       retries: 5

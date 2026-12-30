@@ -186,6 +186,16 @@ class LedgerControllerIntegrationTest {
     }
 
     @Test
+    void getBalance_returns502_notUnauthorized_whenLedgerRejectsInternalToken() throws Exception {
+        when(phantomTokenResolver.resolve(any())).thenReturn(new InternalToken("ledger-service", "resolved-jwt-value"));
+        ledgerFailure.set(Status.UNAUTHENTICATED);
+
+        performAuthenticatedGetBalance()
+                .andExpect(status().isBadGateway())
+                .andExpect(header().doesNotExist("WWW-Authenticate"));
+    }
+
+    @Test
     void getBalance_mapsDownstreamNotFound_to404Problem() throws Exception {
         when(phantomTokenResolver.resolve(any())).thenReturn(new InternalToken("ledger-service", "resolved-jwt-value"));
         ledgerFailure.set(Status.NOT_FOUND.withDescription("account 42 missing for user 7"));

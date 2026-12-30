@@ -32,7 +32,9 @@ public class LedgerController {
                 balance.getBalance().getCurrency().name(),
                 balance.getBalance().getAmount(),
                 balance.getStatus().name(),
-                Instant.ofEpochSecond(balance.getUpdatedAt().getSeconds(), balance.getUpdatedAt().getNanos())
+                balance.hasUpdatedAt()
+                        ? Instant.ofEpochSecond(balance.getUpdatedAt().getSeconds(), balance.getUpdatedAt().getNanos())
+                        : null
         );
     }
 }

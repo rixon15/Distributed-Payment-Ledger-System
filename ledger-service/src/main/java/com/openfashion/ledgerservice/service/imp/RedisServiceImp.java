@@ -57,8 +57,8 @@ public class RedisServiceImp implements RedisService {
     private final Object initLock = new Object();
 
     private static final String IDEMPOTENCY_KEY = "ledger:idempotency:set";
-    private static final String DB_SNAPSHOT_KEY = "ledger:db:snapshot";
-    private static final String PENDING_DELTA_KEY = "ledger:pending:delta";
+    static final String DB_SNAPSHOT_KEY = "ledger:db:snapshot";
+    static final String PENDING_DELTA_KEY = "ledger:pending:delta";
 
     private static final String STREAM_KEY = "ledger:stream:tx";
     private static final String STREAM_GROUP = "ledger-stream-group";

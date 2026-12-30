@@ -3,6 +3,7 @@ package org.example.gatewayservice.core.error;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -28,7 +29,11 @@ public class GatewayExceptionHandler {
     @ExceptionHandler(StatusRuntimeException.class)
     public ProblemDetail handleDownstreamStatus(StatusRuntimeException e) {
         Status status = e.getStatus();
-        HttpStatusCode httpStatus = GrpcStatusHttpMapper.toHttpStatus(status.getCode());
+        // The client's own credentials were already accepted by PhantomTokenFilter. A service rejecting the internal
+        // token is a fault between the gateway and that service, which a 401 would blame on the client.
+        HttpStatusCode httpStatus = status.getCode() == Status.Code.UNAUTHENTICATED
+                ? HttpStatus.BAD_GATEWAY
+                : GrpcStatusHttpMapper.toHttpStatus(status.getCode());
 
         if (httpStatus.is5xxServerError()) log.warn("Downstream gRPC call failed with {}", status, e);
 
