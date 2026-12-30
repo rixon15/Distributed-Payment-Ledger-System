@@ -2,6 +2,7 @@ package org.example.gatewayservice.auth;
 
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.JOSEObjectType;
+import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
 import com.nimbusds.jose.crypto.RSASSAVerifier;
 import com.nimbusds.jose.jwk.ECKey;
@@ -12,14 +13,11 @@ import com.nimbusds.jwt.SignedJWT;
 import org.example.gatewayservice.auth.exception.DpopValidationException;
 import org.springframework.stereotype.Component;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.text.ParseException;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Base64;
 import java.util.Date;
+import java.util.Set;
 
 
 @Component
@@ -27,12 +25,16 @@ public class DpopProofValidator {
 
     static final Duration FRESHNESS_WINDOW = Duration.ofSeconds(60);
     private static final JOSEObjectType DPOP_TYPE = new JOSEObjectType("dpop+jwt");
+    // FAPI 2.0 Security Profile, section 5.4: no RSASSA-PKCS1-v1_5 (RS256). Same list as authorization-service.
+    private static final Set<JWSAlgorithm> ALLOWED_ALGORITHMS = Set.of(JWSAlgorithm.PS256, JWSAlgorithm.ES256);
 
     public String validate(DpopValidationRequest request) {
         SignedJWT proof = parse(request.proof());
 
         if (!DPOP_TYPE.equals(proof.getHeader().getType()))
             throw new DpopValidationException("DPoP proof has wrong typ header");
+        if (!ALLOWED_ALGORITHMS.contains(proof.getHeader().getAlgorithm()))
+            throw new DpopValidationException("DPoP proof algorithm is not allowed");
 
         JWK jwk = extractJwk(proof);
 
@@ -118,18 +120,7 @@ public class DpopProofValidator {
     private void validateAth(JWTClaimsSet claims, String opaqueToken) {
         Object ath = claims.getClaim("ath");
 
-        if (!(ath instanceof String athValue) || !computeAth(opaqueToken).equals(athValue))
+        if (!(ath instanceof String athValue) || !AccessTokenHash.of(opaqueToken).equals(athValue))
             throw new DpopValidationException("DPoP proof ath does not match token");
-    }
-
-    private String computeAth(String opaqueToken) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest(opaqueToken.getBytes(StandardCharsets.UTF_8));
-
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(hash);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 not available", e);
-        }
     }
 }

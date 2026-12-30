@@ -19,9 +19,9 @@ public class PhantomTokenResolver {
     private final DpopReplayGuard dpopReplayGuard;
     private final AuthServiceGrpc.AuthServiceBlockingStub authServiceBlockingStub;
 
-    public String resolve(TokenResolutionRequest request) {
-        CachedToken token = tokenCacheService.get(request.opaqueToken())
-                .orElseGet(() -> exchangeAndCache(request.opaqueToken(), request.dpopProof()));
+    public InternalToken resolve(TokenResolutionRequest request) {
+        CachedToken token = tokenCacheService.get(request.opaqueToken(), request.audience())
+                .orElseGet(() -> exchangeAndCache(request));
 
         String jti = dpopProofValidator.validate(new DpopValidationRequest(
                 request.dpopProof(), token.cnfJkt(), request.httpMethod(), request.httpUri(), request.opaqueToken()
@@ -29,13 +29,14 @@ public class PhantomTokenResolver {
 
         dpopReplayGuard.checkAndRecord(jti);
 
-        return token.accessToken();
+        return new InternalToken(request.audience(), token.accessToken());
     }
 
-    private CachedToken exchangeAndCache(String opaqueToken, String dpopProof) {
+    private CachedToken exchangeAndCache(TokenResolutionRequest request) {
         TokenExchangeResponse response = authServiceBlockingStub.exchangeToken(TokenExchangeRequest.newBuilder()
-                .setOpaqueToken(opaqueToken)
-                .setDpopProof(dpopProof)
+                .setOpaqueToken(request.opaqueToken())
+                .setDpopProof(request.dpopProof())
+                .setResource(request.audience())
                 .build());
 
         if(response.getResultCase() != TokenExchangeResponse.ResultCase.RESOLVED)
@@ -48,7 +49,7 @@ public class PhantomTokenResolver {
                 Instant.ofEpochSecond(resolved.getExpiresAt().getSeconds(), resolved.getExpiresAt().getNanos())
         );
 
-        tokenCacheService.put(opaqueToken, token);
+        tokenCacheService.put(request.opaqueToken(), request.audience(), token);
 
         return token;
     }
