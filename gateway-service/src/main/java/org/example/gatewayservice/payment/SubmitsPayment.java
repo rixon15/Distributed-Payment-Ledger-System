@@ -1,0 +1,34 @@
+package org.example.gatewayservice.payment;
+
+import io.swagger.v3.oas.annotations.headers.Header;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import org.example.gatewayservice.core.openapi.Problem;
+
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+/** Describes the answers all payment submissions share, for {@code openapi.yaml}. */
+@Target(ElementType.METHOD)
+@Retention(RetentionPolicy.RUNTIME)
+@ApiResponse(responseCode = "201", description = "The payment has ended: `COMPLETED`, or `FAILED` with a `failureReason`",
+        headers = @Header(name = "Location", description = "The payment", schema = @Schema(type = "string")))
+@ApiResponse(responseCode = "202", description = "Still `PENDING`; poll the `Location`",
+        headers = @Header(name = "Location", description = "The payment", schema = @Schema(type = "string")))
+@ApiResponse(responseCode = "413", description = "The body is larger than any valid payment", content = @Content(
+        mediaType = "application/problem+json", schema = @Schema(implementation = Problem.class)))
+@ApiResponse(responseCode = "415", description = "The body is not `application/json`", content = @Content(
+        mediaType = "application/problem+json", schema = @Schema(implementation = Problem.class)))
+@ApiResponse(responseCode = "422", description = "`idempotency_key_reused`: the key belongs to a different request",
+        content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = Problem.class)))
+@ApiResponse(responseCode = "429", description = "`payment_limit_reached`: nothing was saved, the key may be used again later",
+        content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = Problem.class)))
+@interface SubmitsPayment {
+
+    String OUTCOME_UNKNOWN = """
+            A 500, 503 or 504 with the code `payment_outcome_unknown` means the payment may exist. Repeat the request \
+            with the same `Idempotency-Key`: it returns the payment or creates it. A new key could pay twice.""";
+}

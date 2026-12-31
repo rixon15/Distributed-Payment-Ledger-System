@@ -591,6 +591,8 @@ def payment_checks(checks, alice, bob):
     checks.status("someone else's payment: 404, even for its receiver",
                   bob.request("GET", f"/v1/payments/{first.json()['id']}"), 404)
     checks.status("transfer to oneself: 400", alice.pay("/v1/transfers", "1", alice_id), 400)
+    checks.status("body over 1 KB: 413", alice.request(
+        "POST", "/v1/deposits", body=" " * 1025, key=str(uuid.uuid4())), 413)
     checks.status("amount as a number: 400", alice.request(
         "POST", "/v1/deposits", body='{"amount": 10, "currency": "USD"}', key=str(uuid.uuid4())), 400)
 

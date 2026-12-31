@@ -34,6 +34,15 @@ cache: a request that can move money always asks authorization-service.
 
 ## API
 
+[openapi.yaml](openapi.yaml) describes every endpoint, field and answer. It is generated from the controllers, and
+`OpenApiSpecTest` fails when the two differ, so an API change always shows up in the diff. After an intended change:
+
+```bash
+./mvnw -pl gateway-service -am test -Dtest=OpenApiSpecTest -Dsurefire.failIfNoSpecifiedTests=false -Dopenapi.update=true
+```
+
+The running gateway doesn't serve it.
+
 | Request | Answer |
 |---|---|
 | `GET /v1/balance?currency=USD` | the caller's account in that currency, 404 if there is none |
@@ -63,6 +72,13 @@ client doesn't choose the wait, since every waiting request holds resources here
 Request bodies are read strictly: unknown fields, repeated fields and amounts sent as numbers are refused. Many JSON
 libraries read numbers as floating point, which can't hold every amount exactly.
 
+### Size limits
+
+| Part | Limit | Above it |
+|---|---|---|
+| body | 1 KB (`gateway.max-body-size`), a transfer is about 150 bytes | 413. Refused before authentication if the size is declared, otherwise counted while it is read |
+| all headers together | 8 KB (`server.max-http-request-header-size`), a proof with an RSA key takes 1 to 2 KB | 400 from Tomcat |
+
 ### Errors
 
 Errors are RFC 9457 problem details:
@@ -72,6 +88,7 @@ Errors are RFC 9457 problem details:
 | 400 | invalid request; `errors` lists every wrong field |
 | 401 | the token or proof was refused; `WWW-Authenticate: DPoP` names which |
 | 404 | unknown path, or nothing found |
+| 413 | the request body is too large |
 | 502 | an internal service gave an unexpected answer, including a refused internal token (not the client's fault, so never 401) |
 | 503 | Redis or an internal service is unavailable |
 | 504 | an internal service missed its deadline |
@@ -116,6 +133,7 @@ What the called service checks is in the [auth-starter's threat model](../auth-s
 | Asks for another user's balance, or pays with their money | no request field names the caller | |
 | Probes for other users' payments | same 404 as for a missing one | payment-service logs the attempt |
 | Hides a second amount in a request | strict JSON | |
+| Sends huge requests | [size limits](#size-limits) | the number of requests is **not yet limited**, rate limits are planned |
 | Changes a payment inside a compromised gateway | **not yet stopped**, client-signed payments are planned | |
 | Reads the gateway's Redis | client tokens are stored only as hashes | **partly**: cached internal JWTs are readable, and usable for up to 60s (plus 30s clock skew) by someone who can also reach a service's gRPC port |
 | Redis outage | requests get 503 | without it a replay can't be detected |

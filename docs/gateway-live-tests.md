@@ -67,6 +67,7 @@ Debezium and restarts the two Redis containers). The rest are done by hand.
 - [ ] **auto** Revoke the token → the next payment is refused at once, not after 60s
 - [ ] **auto** Two transfers at once that together exceed the balance → only one succeeds
 - [ ] Kill the ledger mid-transfer, restart → applied exactly once
+- [ ] **auto** Body over 1 KB → 413
 - [ ] **auto** More money than the limit allows → 429 (the `dev` profile's limits are far higher than the defaults)
 
 ## 5. Tamper resistance (PR C)

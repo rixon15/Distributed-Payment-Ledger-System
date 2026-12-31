@@ -2,10 +2,17 @@ package org.example.gatewayservice.payment;
 
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.example.gatewayservice.core.error.GrpcStatusHttpMapper;
+import org.example.gatewayservice.core.openapi.CommonErrors;
+import org.example.gatewayservice.core.openapi.Problem;
 import org.example.gatewayservice.grpc.CircuitOpenException;
 import org.example.grpc.common.CurrencyType;
 import org.example.grpc.common.Money;
@@ -33,19 +40,26 @@ import java.util.function.Function;
  * A refused payment is not an HTTP error, because the request itself was handled and the payment can be looked up.
  */
 @Slf4j
+@CommonErrors
 @RestController
 @RequestMapping("/v1")
 @RequiredArgsConstructor
 public class PaymentController {
 
     private static final String IDEMPOTENCY_KEY = "Idempotency-Key";
+    private static final String IDEMPOTENCY_KEY_DESCRIPTION = "A new random value for each payment the user wants to "
+            + "make, and the same one whenever that request is repeated. Visible ASCII characters only.";
 
     private final PaymentServiceGrpc.PaymentServiceBlockingStub paymentServiceStub;
     private final PaymentProperties properties;
 
+    @Operation(summary = "Pay another user", description = SubmitsPayment.OUTCOME_UNKNOWN)
+    @SubmitsPayment
     @PostMapping("/transfers")
-    public ResponseEntity<SubmittedPaymentResponse> transfer(@RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
-                                                             @Valid @RequestBody TransferRequest request) {
+    public ResponseEntity<SubmittedPaymentResponse> transfer(
+            @Parameter(description = IDEMPOTENCY_KEY_DESCRIPTION, schema = @Schema(minLength = 1, maxLength = 255))
+            @RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
+            @Valid @RequestBody TransferRequest request) {
         return submit(stub -> stub.submitTransfer(SubmitTransferRequest.newBuilder()
                 .setReceiverId(request.receiverId())
                 .setIdempotencyKey(idempotencyKey)
@@ -54,9 +68,13 @@ public class PaymentController {
                 .build()));
     }
 
+    @Operation(summary = "Move money from the caller's bank to their balance", description = SubmitsPayment.OUTCOME_UNKNOWN)
+    @SubmitsPayment
     @PostMapping("/deposits")
-    public ResponseEntity<SubmittedPaymentResponse> deposit(@RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
-                                                            @Valid @RequestBody CashRequest request) {
+    public ResponseEntity<SubmittedPaymentResponse> deposit(
+            @Parameter(description = IDEMPOTENCY_KEY_DESCRIPTION, schema = @Schema(minLength = 1, maxLength = 255))
+            @RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
+            @Valid @RequestBody CashRequest request) {
         return submit(stub -> stub.submitDeposit(SubmitDepositRequest.newBuilder()
                 .setIdempotencyKey(idempotencyKey)
                 .setAmount(money(request.amount(), request.currency()))
@@ -64,9 +82,13 @@ public class PaymentController {
                 .build()));
     }
 
+    @Operation(summary = "Move money from the caller's balance to their bank", description = SubmitsPayment.OUTCOME_UNKNOWN)
+    @SubmitsPayment
     @PostMapping("/withdrawals")
-    public ResponseEntity<SubmittedPaymentResponse> withdraw(@RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
-                                                             @Valid @RequestBody CashRequest request) {
+    public ResponseEntity<SubmittedPaymentResponse> withdraw(
+            @Parameter(description = IDEMPOTENCY_KEY_DESCRIPTION, schema = @Schema(minLength = 1, maxLength = 255))
+            @RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
+            @Valid @RequestBody CashRequest request) {
         return submit(stub -> stub.submitWithdrawal(SubmitWithdrawalRequest.newBuilder()
                 .setIdempotencyKey(idempotencyKey)
                 .setAmount(money(request.amount(), request.currency()))
@@ -74,6 +96,10 @@ public class PaymentController {
                 .build()));
     }
 
+    @Operation(summary = "Look up one of the caller's own payments")
+    @ApiResponse(responseCode = "200", description = "The payment")
+    @ApiResponse(responseCode = "404", description = "No such payment, or it belongs to someone else", content = @Content(
+            mediaType = "application/problem+json", schema = @Schema(implementation = Problem.class)))
     @GetMapping("/payments/{id}")
     public PaymentResponse getPayment(@PathVariable UUID id) {
         GetPaymentStatusResponse payment = paymentServiceStub.getPaymentStatus(

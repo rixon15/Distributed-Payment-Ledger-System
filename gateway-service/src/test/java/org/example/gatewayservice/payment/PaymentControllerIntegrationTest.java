@@ -8,6 +8,7 @@ import io.grpc.stub.StreamObserver;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.example.gatewayservice.auth.InternalToken;
 import org.example.gatewayservice.auth.PhantomTokenResolver;
+import org.example.gatewayservice.support.OpenApiSpec;
 import org.example.grpc.common.CurrencyType;
 import org.example.grpc.common.Money;
 import org.example.grpc.payment.*;
@@ -21,7 +22,10 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.boot.webmvc.test.autoconfigure.MockMvcBuilderCustomizer;
+import org.springframework.context.annotation.Bean;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -29,6 +33,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.ResultMatcher;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 
@@ -332,6 +337,16 @@ class PaymentControllerIntegrationTest {
             return Grpc.newServerBuilderForPort(0, InsecureServerCredentials.create()).addService(PAYMENTS).build().start();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+    }
+
+    @TestConfiguration
+    static class EveryAnswerIsDocumented {
+
+        @Bean
+        MockMvcBuilderCustomizer statusIsDocumented() throws IOException {
+            ResultMatcher documented = OpenApiSpec.statusIsDocumented();
+            return builder -> builder.alwaysExpect(documented);
         }
     }
 

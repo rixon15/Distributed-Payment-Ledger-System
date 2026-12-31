@@ -27,6 +27,8 @@ import org.example.grpc.ledger.ListBalanceResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
@@ -209,7 +211,7 @@ class LedgerControllerIntegrationTest {
                 .andExpect(jsonPath("$.balances.length()").value(2))
                 .andExpect(jsonPath("$.balances[0].currency").value("EUR"))
                 .andExpect(jsonPath("$.balances[1].status").value("CLOSED"))
-                .andExpect(jsonPath("$.balances[1].updatedAt").isEmpty());
+                .andExpect(jsonPath("$.balances[1].updatedAt").doesNotExist());
     }
 
     @Test
@@ -221,6 +223,17 @@ class LedgerControllerIntegrationTest {
                 .andExpect(status().isNotFound())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
                 .andExpect(jsonPath("$.detail").doesNotExist());
+    }
+
+    /** The last two exist in the protobuf enum, where the last one can't even be sent. */
+    @ParameterizedTest
+    @ValueSource(strings = {"GBP", "", "CURRENCY_TYPE_UNSPECIFIED", "UNRECOGNIZED"})
+    void getBalance_unknownCurrencyIs400(String currency) throws Exception {
+        when(phantomTokenResolver.resolve(any())).thenReturn(new InternalToken("ledger-service", "resolved-jwt-value"));
+
+        mockMvc.perform(get("/v1/balance").param("currency", currency)
+                        .header("Authorization", "DPoP opaque-token").header("DPoP", "proof"))
+                .andExpect(status().isBadRequest());
     }
 
     @Test
