@@ -8,11 +8,10 @@ import org.example.paymentservice.core.exception.PaymentNotFoundException;
 import org.example.paymentservice.core.exception.VelocityLimitExceededException;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.CurrencyType;
-import org.example.paymentservice.model.OutboxEvent;
 import org.example.paymentservice.model.Payment;
 import org.example.paymentservice.model.PaymentStatus;
 import org.example.paymentservice.model.PaymentType;
-import org.example.paymentservice.repository.OutboxRepository;
+import org.example.paymentservice.model.ReviewReason;
 import org.example.paymentservice.repository.PaymentRepository;
 import org.example.paymentservice.service.RequestFingerprint;
 import org.example.paymentservice.service.implementation.PaymentServiceImp;
@@ -35,7 +34,6 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
-import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -71,14 +69,6 @@ class PaymentServiceUnitTest {
     private TransactionTemplate tx;
 
     @Mock
-    private OutboxRepository outboxRepository;
-
-    @Mock
-    private ObjectMapper objectMapper;
-
-
-
-    @Mock
     private RestClient.RequestBodyUriSpec requestBodyUriSpec;
 
     @Mock
@@ -101,8 +91,6 @@ class PaymentServiceUnitTest {
                 List.of(transferStrategy, depositStrategy, withdrawalStrategy),
                 restClient,
                 tx,
-                outboxRepository,
-                objectMapper,
                 velocityLimiter,
                 meterRegistry
         );
@@ -117,8 +105,6 @@ class PaymentServiceUnitTest {
                 List.of(transferStrategy, depositStrategy, withdrawalStrategy),
                 restClient,
                 tx,
-                outboxRepository,
-                objectMapper,
                 velocityLimiter,
                 meterRegistry
         );
@@ -420,7 +406,6 @@ class PaymentServiceUnitTest {
 
         verify(paymentRepository).save(argThat(payment ->
                 payment.getStatus() == PaymentStatus.FAILED && "Risk rejected: fraud".equals(payment.getErrorMessage())));
-        verifyNoInteractions(outboxRepository);
         verify(transferStrategy, never()).execute(any(), any());
     }
 
@@ -444,7 +429,6 @@ class PaymentServiceUnitTest {
 
         verify(paymentRepository).save(argThat(payment ->
                 payment.getStatus() == PaymentStatus.FAILED && "Risk rejected: Risk Service Unavailable".equals(payment.getErrorMessage())));
-        verifyNoInteractions(outboxRepository);
         verify(transferStrategy, never()).execute(any(), any());
     }
 
@@ -463,16 +447,14 @@ class PaymentServiceUnitTest {
         when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "manual-review-key")).thenReturn(Optional.empty());
         stubInsert();
         when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
-        when(objectMapper.writeValueAsString(any(Payment.class))).thenReturn("{\"status\":\"MANUAL_REVIEW\"}");
 
         paymentService.processPayment(senderId, request);
 
         verify(paymentRepository).save(argThat(payment ->
                 payment.getStatus() == PaymentStatus.MANUAL_REVIEW &&
-                        "needs review".equals(payment.getErrorMessage()) &&
-                        payment.getUpdatedAt() != null
+                        payment.getReviewReason() == ReviewReason.RISK &&
+                        "needs review".equals(payment.getErrorMessage())
         ));
-        verify(outboxRepository).save(any(OutboxEvent.class));
         verify(transferStrategy, never()).execute(any(), any());
     }
 
@@ -542,7 +524,6 @@ class PaymentServiceUnitTest {
 
         verify(paymentRepository).save(argThat(saved ->
                 saved.getStatus() == PaymentStatus.FAILED && "Risk rejected: retry rejected".equals(saved.getErrorMessage())));
-        verifyNoInteractions(outboxRepository);
         verify(transferStrategy, never()).execute(any(), any());
     }
 
@@ -558,7 +539,6 @@ class PaymentServiceUnitTest {
 
         when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
         when(transferStrategy.supports(type)).thenReturn(true);
-        when(objectMapper.writeValueAsString(any(Payment.class))).thenReturn("{}");
 
         paymentService.resumeProcessing(paymentId);
 
@@ -593,8 +573,6 @@ class PaymentServiceUnitTest {
                 List.of(),
                 restClient,
                 tx,
-                outboxRepository,
-                objectMapper,
                 velocityLimiter,
                 meterRegistry
         );
@@ -609,42 +587,17 @@ class PaymentServiceUnitTest {
     }
 
     @Test
-    void claimStuckPayments_shouldMarkPaymentsRecoveringSaveThemAndReturnIds() {
-        Payment p1 = Payment.builder()
-                .id(UUID.randomUUID())
-                .status(PaymentStatus.PENDING)
-                .createdAt(LocalDateTime.now().minusMinutes(10))
-                .build();
+    void resumeProcessing_shouldNotAskRiskAgainAfterAnOperatorApproved() {
+        UUID paymentId = UUID.randomUUID();
+        Payment payment = resumableTransferPayment(paymentId, PaymentStatus.RECOVERING, "resume-cleared");
+        payment.setRiskCleared(true);
+        when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
+        when(transferStrategy.supports(PaymentType.TRANSFER)).thenReturn(true);
 
-        Payment p2 = Payment.builder()
-                .id(UUID.randomUUID())
-                .status(PaymentStatus.PENDING)
-                .createdAt(LocalDateTime.now().minusMinutes(6))
-                .build();
+        paymentService.resumeProcessing(paymentId);
 
-        when(paymentRepository.findStuckPaymentsForRecovery(any(LocalDateTime.class), eq(10)))
-                .thenReturn(List.of(p1, p2));
-
-        List<UUID> result = paymentService.claimStuckPayments(10);
-
-        assertThat(result).containsExactly(p1.getId(), p2.getId());
-        assertThat(p1.getStatus()).isEqualTo(PaymentStatus.RECOVERING);
-        assertThat(p2.getStatus()).isEqualTo(PaymentStatus.RECOVERING);
-        assertThat(p1.getUpdatedAt()).isNotNull();
-        assertThat(p2.getUpdatedAt()).isNotNull();
-
-        verify(paymentRepository).saveAll(List.of(p1, p2));
-    }
-
-    @Test
-    void claimStuckPayments_shouldReturnEmptyListWhenNoPaymentsFound() {
-        when(paymentRepository.findStuckPaymentsForRecovery(any(LocalDateTime.class), eq(5)))
-                .thenReturn(List.of());
-
-        List<UUID> result = paymentService.claimStuckPayments(5);
-
-        assertThat(result).isEmpty();
-        verify(paymentRepository).saveAll(List.of());
+        verifyNoInteractions(restClient);
+        verify(transferStrategy).execute(eq(payment), any(PaymentRequest.class));
     }
 
     /** Inserts get an id, and the payment can be read back afterwards. */

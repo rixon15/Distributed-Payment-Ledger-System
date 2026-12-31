@@ -2,6 +2,7 @@ package org.example.paymentservice.repository;
 
 import org.example.paymentservice.model.CurrencyType;
 import org.example.paymentservice.model.Payment;
+import org.example.paymentservice.model.PaymentStatus;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -67,25 +68,33 @@ public interface PaymentRepository extends JpaRepository<Payment, UUID> {
                                        @Param("before") LocalDateTime before);
 
     /**
-     * Claims stale payments for recovery processing. {@code RECOVERING} is included for payments whose previous
-     * recovery attempt failed or crashed.
+     * Locks unfinished payments that recovery should take up: new ones after the first delay, the others once their
+     * next attempt is due. {@code RECOVERING} is included for attempts that failed or crashed.
      *
-     * <p>Uses {@code FOR UPDATE SKIP LOCKED} semantics to reduce worker contention.
-     *
-     * @param threshold upper bound for stale {@code updated_at}
-     * @param limit max number of rows to claim
-     * @return recoverable payments
+     * <p>{@code SKIP LOCKED} lets several instances share the work.
      */
     @Query(value = """
         SELECT * FROM payments
         WHERE status IN ('PENDING', 'RECOVERING')
-        AND updated_at < :threshold
-        ORDER BY updated_at
+        AND (next_recovery_at <= :now OR (next_recovery_at IS NULL AND created_at <= :createdBefore))
+        ORDER BY coalesce(next_recovery_at, created_at)
         LIMIT :limit
         FOR UPDATE SKIP LOCKED
         """, nativeQuery = true)
-    List<Payment> findStuckPaymentsForRecovery(
-            @Param("threshold") LocalDateTime threshold,
-            @Param("limit") int limit
-    );
+    List<Payment> findDueForRecovery(@Param("now") LocalDateTime now,
+                                     @Param("createdBefore") LocalDateTime createdBefore, @Param("limit") int limit);
+
+    @Query("""
+            SELECT count(p) FROM Payment p
+            WHERE p.status IN (PaymentStatus.PENDING, PaymentStatus.RECOVERING, PaymentStatus.AUTHORIZED)
+            AND coalesce(p.handedBackAt, p.createdAt) < :before
+            """)
+    long countUnfinishedSince(@Param("before") LocalDateTime before);
+
+    @Query("SELECT count(p) FROM Payment p WHERE p.status = PaymentStatus.MANUAL_REVIEW")
+    long countInReview();
+
+    List<Payment> findByStatusOrderByCreatedAt(PaymentStatus status);
+
+    List<Payment> findByStatusAndCreatedAtBeforeOrderByCreatedAt(PaymentStatus status, LocalDateTime before);
 }

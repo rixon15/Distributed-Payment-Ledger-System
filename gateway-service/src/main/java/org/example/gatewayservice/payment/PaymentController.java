@@ -1,5 +1,6 @@
 package org.example.gatewayservice.payment;
 
+import com.google.protobuf.Timestamp;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.swagger.v3.oas.annotations.Operation;
@@ -112,7 +113,12 @@ public class PaymentController {
                 payment.getAmount().getAmount(),
                 payment.getAmount().getCurrency().name(),
                 payment.getReceiverId(),
-                Instant.ofEpochSecond(payment.getUpdatedAt().getSeconds(), payment.getUpdatedAt().getNanos()));
+                instant(payment.getCreatedAt()),
+                instant(payment.getUpdatedAt()));
+    }
+
+    private static Instant instant(Timestamp timestamp) {
+        return Instant.ofEpochSecond(timestamp.getSeconds(), timestamp.getNanos());
     }
 
     private ResponseEntity<SubmittedPaymentResponse> submit(

@@ -153,6 +153,7 @@ class PostgresChaosTest {
 
     @DynamicPropertySource
     static void datasourceProperties(DynamicPropertyRegistry registry) {
+        registry.add("spring.grpc.server.port", () -> "0");
         registry.add("spring.datasource.url", () ->
                 "jdbc:postgresql://%s:%d/%s?socketTimeout=1".formatted(
                         TOXIPROXY.getHost(),

@@ -177,17 +177,15 @@ class PaymentStrategyUnitTest {
     }
 
     @Test
-    void reconcileWithBank_shouldFailWhenNotFoundAndRetryExceeded() {
-        stubTxAndPaymentSave();
+    void reconcileWithBank_shouldLeavePaymentPendingWhenTheBankKeepsForgettingIt() {
         Payment payment = samplePayment();
         BankPaymentResponse response =
                 new BankPaymentResponse(UUID.randomUUID(), BankPaymentStatus.NOT_FOUND, "MISSING");
 
         strategy.callReconcileWithBank(payment, response, "http://mock-bank", 4);
 
-        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).isEqualTo("Bank Unavailable");
-        verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "Max retries exceeded");
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
+        verifyNoInteractions(paymentRepository, outboxService, restClient);
     }
 
     @Test

@@ -22,6 +22,7 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Collections;
 import java.util.List;
@@ -77,9 +78,10 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
     public void getPaymentStatus(GetPaymentStatusRequest request, StreamObserver<GetPaymentStatusResponse> responseObserver) {
         Payment payment = paymentService.getPayment(callerId(), uuid(request.getTransactionId(), "transaction_id"));
 
-        // Null until the first update after the insert
-        Instant updatedAt = (payment.getUpdatedAt() != null ? payment.getUpdatedAt() : payment.getCreatedAt())
-                .atZone(ZoneId.systemDefault()).toInstant();
+        // Until a payment has ended, changes are not shown: whether and when they stop would give away a manual review
+        LocalDateTime updatedAt = payment.getStatus().isSettled() && payment.getUpdatedAt() != null
+                ? payment.getUpdatedAt()
+                : payment.getCreatedAt();
 
         responseObserver.onNext(GetPaymentStatusResponse.newBuilder()
                 .setTransactionId(payment.getId().toString())
@@ -89,7 +91,8 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
                         .setAmount(payment.getAmount().toPlainString()))
                 .setReceiverId(payment.getReceiverId().toString())
                 .setFailureReason(failureReasonOf(payment))
-                .setUpdatedAt(Timestamp.newBuilder().setSeconds(updatedAt.getEpochSecond()).setNanos(updatedAt.getNano()))
+                .setUpdatedAt(timestamp(updatedAt))
+                .setCreatedAt(timestamp(payment.getCreatedAt()))
                 .build());
         responseObserver.onCompleted();
     }
@@ -158,6 +161,11 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
         return payment.getFailureReason() == null
                 ? FailureReason.FAILURE_REASON_UNSPECIFIED
                 : FailureReason.valueOf(payment.getFailureReason().name());
+    }
+
+    private static Timestamp timestamp(LocalDateTime time) {
+        Instant instant = time.atZone(ZoneId.systemDefault()).toInstant();
+        return Timestamp.newBuilder().setSeconds(instant.getEpochSecond()).setNanos(instant.getNano()).build();
     }
 
     private static UUID callerId() {

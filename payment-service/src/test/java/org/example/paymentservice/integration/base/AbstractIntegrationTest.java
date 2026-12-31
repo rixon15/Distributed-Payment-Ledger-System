@@ -67,6 +67,10 @@ public abstract class AbstractIntegrationTest {
         registry.add("spring.flyway.enabled", () -> "true");
         registry.add("spring.jpa.hibernate.ddl-auto", () -> "validate");
 
+        // Tests run recovery themselves
+        registry.add("app.recovery.interval", () -> "1h");
+        registry.add("app.recovery.monitor-interval", () -> "1h");
+
         registry.add("spring.profiles.active", () -> "test");
         registry.add("spring.grpc.server.port", () -> "0");
     }

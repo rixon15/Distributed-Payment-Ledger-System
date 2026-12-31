@@ -10,7 +10,6 @@ import org.example.paymentservice.core.exception.PaymentNotFoundException;
 import org.example.paymentservice.core.exception.VelocityLimitExceededException;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.*;
-import org.example.paymentservice.repository.OutboxRepository;
 import org.example.paymentservice.repository.PaymentRepository;
 import org.example.paymentservice.service.PaymentService;
 import org.example.paymentservice.service.RequestFingerprint;
@@ -22,12 +21,9 @@ import org.example.paymentservice.simulator.riskengine.dto.RiskStatus;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
-import tools.jackson.databind.ObjectMapper;
 
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
 
@@ -51,8 +47,6 @@ public class PaymentServiceImp implements PaymentService {
     private final List<PaymentStrategy> strategyList;
     private final RestClient restClient;
     private final TransactionTemplate tx;
-    private final OutboxRepository outboxRepository;
-    private final ObjectMapper objectMapper;
     private final VelocityLimiter velocityLimiter;
     private final MeterRegistry meterRegistry;
 
@@ -234,8 +228,8 @@ public class PaymentServiceImp implements PaymentService {
                 .findFirst()
                 .orElseThrow(() -> new UnsupportedOperationException("Strategy not supported"));
 
-        // The bank may have paid already, so it is too late for a risk decision
-        if (payment.isBankStepStarted()) {
+        // The bank may have paid already, so it is too late for a risk decision. Or an operator has made it.
+        if (payment.isBankStepStarted() || payment.isRiskCleared()) {
             strategy.execute(payment, request);
             return;
         }
@@ -256,29 +250,6 @@ public class PaymentServiceImp implements PaymentService {
         }
 
         strategy.execute(payment, request);
-    }
-
-    /**
-     * Claims stale payments and marks them as RECOVERING. The claim must be committed before
-     * {@link #resumeProcessing} runs: that uses its own transactions and would wait forever on the claimed rows.
-     */
-    @Transactional
-    public List<UUID> claimStuckPayments(int batchSize) {
-        LocalDateTime threshold = LocalDateTime.now().minusMinutes(5);
-
-        List<Payment> stuckPayments = paymentRepository.findStuckPaymentsForRecovery(threshold, batchSize);
-
-        List<UUID> claimedIds = new ArrayList<>();
-
-        for (Payment p : stuckPayments) {
-            p.setStatus(PaymentStatus.RECOVERING);
-            p.setUpdatedAt(LocalDateTime.now());
-            claimedIds.add(p.getId());
-        }
-
-        paymentRepository.saveAll(stuckPayments);
-
-        return claimedIds;
     }
 
     private boolean isIdempotencyConstraintViolation(DataIntegrityViolationException e) {
@@ -317,27 +288,13 @@ public class PaymentServiceImp implements PaymentService {
         });
     }
 
-    /**
-     * Marks payment for manual review and emits outbox event for downstream handling.
-     */
+    /** The ledger is not told: it has either not heard of the payment, or only holds the funds. */
     private void handleManualReview(Payment payment, String reason) {
         log.warn("Payment {} flagged for MANUAL REVIEW: {}", payment.getId(), reason);
 
         tx.executeWithoutResult(_ -> {
-            payment.setStatus(PaymentStatus.MANUAL_REVIEW);
-            payment.setErrorMessage(reason);
-            payment.setUpdatedAt(LocalDateTime.now());
+            payment.sendToReview(ReviewReason.RISK, reason);
             paymentRepository.save(payment);
-
-            //TODO: implement a way to handle the payments manually
-            outboxRepository.save(
-                    OutboxEvent.builder()
-                            .aggregateId(payment.getId().toString())
-                            .eventType(payment.getType())
-                            .payload(objectMapper.writeValueAsString(payment))
-                            .createdAt(Instant.now())
-                            .build()
-            );
         });
     }
 

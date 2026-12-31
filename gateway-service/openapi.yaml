@@ -593,6 +593,9 @@ components:
       properties:
         amount:
           type: string
+        createdAt:
+          type: string
+          format: date-time
         currency:
           type: string
         failureReason:
@@ -613,6 +616,7 @@ components:
           format: date-time
       required:
       - amount
+      - createdAt
       - currency
       - id
       - receiverId

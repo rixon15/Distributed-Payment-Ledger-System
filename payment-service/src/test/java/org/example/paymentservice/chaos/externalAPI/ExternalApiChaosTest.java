@@ -67,6 +67,7 @@ class ExternalApiChaosTest {
 
     @DynamicPropertySource
     static void registerProperties(DynamicPropertyRegistry registry) {
+        registry.add("spring.grpc.server.port", () -> "0");
         ExternalServices.register(registry);
 
         registry.add("spring.datasource.url", () ->

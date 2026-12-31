@@ -11,6 +11,7 @@ import org.example.paymentservice.model.FailureReason;
 import org.example.paymentservice.model.Payment;
 import org.example.paymentservice.model.PaymentStatus;
 import org.example.paymentservice.model.PaymentType;
+import org.example.paymentservice.model.ReviewReason;
 import org.example.paymentservice.repository.PaymentRepository;
 import org.example.paymentservice.scheduler.PaymentRecoveryScheduler;
 import org.example.paymentservice.service.PaymentService;
@@ -117,6 +118,7 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
         publishResult(paymentId, ledgerType, "REJECTED_VALIDATION", "VALIDATION");
 
         awaitStatus(paymentId, PaymentStatus.MANUAL_REVIEW);
+        assertThat(reload(paymentId).getReviewReason()).isEqualTo(ReviewReason.LEDGER_REFUSED);
     }
 
     @Test
@@ -273,8 +275,8 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
         recoveryScheduler.recoverStuckPayment();
 
         assertThat(reload(paymentId).getStatus()).isEqualTo(PaymentStatus.MANUAL_REVIEW);
-        assertThat(jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM outbox_events WHERE payload->'payload'->>'status' = 'POSTED'", Integer.class)).isZero();
+        assertThat(reload(paymentId).getReviewReason()).isEqualTo(ReviewReason.RISK);
+        assertOutboxCount(0);
     }
 
     /**
@@ -316,7 +318,7 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
     }
 
     private void makeStale(UUID paymentId) {
-        jdbcTemplate.update("UPDATE payments SET updated_at = LOCALTIMESTAMP - INTERVAL '1 day' WHERE id = ?", paymentId);
+        jdbcTemplate.update("UPDATE payments SET created_at = created_at - INTERVAL '10 minutes' WHERE id = ?", paymentId);
     }
 
     private String statusInDb(UUID paymentId) {

@@ -108,8 +108,9 @@ public abstract class PaymentStrategy {
             case NOT_FOUND -> {
 
                 if (retryCount > 3) {
-                    log.error("Max retries reached for payment {}. Bank stuck in NOT_FOUND.", payment.getId());
-                    handleFailure(payment, "Bank Unavailable", "Max retries exceeded");
+                    // It keeps saying so right after being asked to pay, which makes no sense and so proves nothing
+                    log.error("Max retries reached for payment {}. Bank stuck in NOT_FOUND, recovery will ask again.",
+                            payment.getId());
                     return;
                 }
 
