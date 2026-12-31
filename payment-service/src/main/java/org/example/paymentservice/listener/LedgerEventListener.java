@@ -9,6 +9,7 @@ import org.example.paymentservice.repository.PaymentRepository;
 import org.example.paymentservice.service.strategy.WithdrawStrategy;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -36,7 +37,8 @@ public class LedgerEventListener {
 
     /**
      * Handles messages from {@code transaction.response}. Results are delivered at least once, so one that no longer
-     * fits the payment's state is skipped.
+     * fits the payment's state is skipped. One that can never be processed is discarded; any other failure is thrown
+     * and retried until it works (see {@code KafkaConfig}), because a lost result leaves a payment unfinished.
      */
     @KafkaListener(topics = "transaction.response", groupId = "payment-group")
     public void onLedgerResponse(String message) {
@@ -75,8 +77,11 @@ public class LedgerEventListener {
                 }
                 default -> log.debug("Ignoring ledger result of type {}", type);
             }
-        } catch (IllegalArgumentException _) {
-            log.error("Discarding message with invalid UUID format. Payload: {}", message);
+        } catch (IllegalArgumentException | JacksonException _) {
+            log.error("Discarding message with invalid JSON or UUID format. Payload: {}", message);
+        } catch (PaymentNotFoundException e) {
+            // The payment is committed together with the event the ledger answers, so it can't still be on its way
+            log.error("Discarding ledger result for an unknown payment. Payload: {}", message, e);
         } catch (Exception e) {
             log.error("System error processing ledger response", e);
             throw new RuntimeException("Failed to process ledger response", e);
@@ -96,6 +101,10 @@ public class LedgerEventListener {
             reject(payment, PaymentStatus.FAILED, reason);
             return;
         }
+
+        // Committed before the bank is called, so that recovery knows to continue there if we crash
+        payment.setFundsReserved(true);
+        payment = paymentRepository.save(payment);
 
         log.info("Ledger confirmed WITHDRAWAL_RESERVE. Calling bank for payment: {}", paymentId);
         withdrawStrategy.reconcilePaymentWithBank(payment);

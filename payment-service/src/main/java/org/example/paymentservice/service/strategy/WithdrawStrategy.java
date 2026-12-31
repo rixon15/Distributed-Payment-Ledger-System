@@ -42,10 +42,16 @@ public class WithdrawStrategy extends PaymentStrategy {
     }
 
     /**
-     * Starts withdrawal by publishing pending state to outbox.
+     * Asks the ledger to reserve the funds, or continues with the bank if they already are. Recovery may ask for the
+     * reserve again: the ledger applies it once.
      */
     @Override
     public void execute(Payment payment, PaymentRequest request) {
+        if (payment.isFundsReserved()) {
+            reconcilePaymentWithBank(payment);
+            return;
+        }
+
         finalizeStatus(payment, PaymentStatus.PENDING, null);
     }
 

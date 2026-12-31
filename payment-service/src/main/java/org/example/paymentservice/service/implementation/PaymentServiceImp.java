@@ -178,10 +178,16 @@ public class PaymentServiceImp implements PaymentService {
                 .findFirst()
                 .orElseThrow(() -> new UnsupportedOperationException("Strategy not supported"));
 
+        // The bank may have paid already, so it is too late for a risk decision
+        if (payment.isFundsReserved()) {
+            strategy.execute(payment, request);
+            return;
+        }
+
         RiskResponse riskResult = checkRisk(payment.getUserId(), request);
         log.info("Rechecked risk result for payment {}: {}", payment.getId(), riskResult.status());
 
-        // A stuck withdrawal may already be reserved or even paid by the bank, so it can't simply be failed
+        // The ledger may be reserving a stuck withdrawal right now, so it can't simply be failed
         if (riskResult.status() == RiskStatus.MANUAL_REVIEW ||
                 (riskResult.status() == RiskStatus.REJECTED && payment.getType() == PaymentType.WITHDRAWAL)) {
             handleManualReview(payment, riskResult.reason());

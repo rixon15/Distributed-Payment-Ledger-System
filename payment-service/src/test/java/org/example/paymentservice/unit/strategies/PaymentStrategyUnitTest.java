@@ -125,15 +125,13 @@ class PaymentStrategyUnitTest {
     }
 
     @Test
-    void reconcileWithBank_shouldHandleNullBankResponseAsFailure() {
-        stubTxAndPaymentSave();
+    void reconcileWithBank_shouldLeavePaymentPendingWithoutAnAnswer() {
         Payment payment = samplePayment();
 
         strategy.callReconcileWithBank(payment, null, "http://mock-bank", 0);
 
-        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).isEqualTo("Bank Service Unavailable");
-        verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "Failed to reach bank service");
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
+        verifyNoInteractions(paymentRepository, outboxService);
     }
 
     @Test
@@ -216,8 +214,7 @@ class PaymentStrategyUnitTest {
     }
 
     @Test
-    void reconcileWithBank_shouldFailWhenExecuteNewPaymentThrows() {
-        stubTxAndPaymentSave();
+    void reconcileWithBank_shouldLeavePaymentPendingWhenExecuteNewPaymentThrows() {
         Payment payment = samplePayment();
         BankPaymentResponse first =
                 new BankPaymentResponse(UUID.randomUUID(), BankPaymentStatus.NOT_FOUND, "MISSING");
@@ -226,13 +223,8 @@ class PaymentStrategyUnitTest {
 
         strategy.callReconcileWithBank(payment, first, "http://mock-bank", 0);
 
-        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).startsWith("Bank API Error:");
-        verify(outboxService).saveOutboxEvent(
-                eq(payment),
-                eq(TransactionStatus.FAILED),
-                eq("Bank service unreachable or malformed response")
-        );
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
+        verifyNoInteractions(paymentRepository, outboxService);
     }
 
     private void stubTxAndPaymentSave() {

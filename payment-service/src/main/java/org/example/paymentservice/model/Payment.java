@@ -64,6 +64,13 @@ public class Payment {
     @Enumerated(EnumType.STRING)
     private PaymentStatus status;
 
+    /**
+     * Set once the ledger holds the funds of a withdrawal, and saved before the bank is first asked to pay. From then
+     * on only an answer from the bank may end the payment.
+     */
+    @Column(nullable = false)
+    private boolean fundsReserved;
+
     /** External bank transaction correlation id, if available. */
     private String externalTransactionId;
 

@@ -82,11 +82,14 @@ public abstract class PaymentStrategy {
 
     /**
      * Reconciliation helper that transitions payment based on bank status.
+     *
+     * <p>Only an explicit answer ends the payment. No answer (timeout, 5xx) says nothing about whether the bank paid,
+     * so the payment is left as it is and {@code PaymentRecoveryScheduler} asks again. That is safe because the bank
+     * deduplicates on the payment id.
      */
     protected void reconcileWithBank(Payment payment, BankPaymentResponse bankResult, String bankUrl, int retryCount) {
         if (bankResult == null) {
-            log.error("Bank reconciliation failed: null response (likely HTTP 5xx or timeout) for payment {}", payment.getId());
-            handleFailure(payment, "Bank Service Unavailable", "Failed to reach bank service");
+            log.error("No answer from the bank for payment {}. Outcome unknown, recovery will ask again.", payment.getId());
             return;
         }
 
@@ -139,9 +142,7 @@ public abstract class PaymentStrategy {
             // After the POST, we use the same reconciliation logic
             reconcileWithBank(payment, response, bankUrl, retryCount);
         } catch (Exception e) {
-            log.error("POST /pay failed for payment {}: {}", payment.getId(), e.getMessage());
-            handleFailure(payment, "Bank API Error: " + e.getClass().getSimpleName(),
-                    "Bank service unreachable or malformed response");
+            log.error("POST /pay failed for payment {}. Outcome unknown, recovery will ask again.", payment.getId(), e);
         }
     }
 }

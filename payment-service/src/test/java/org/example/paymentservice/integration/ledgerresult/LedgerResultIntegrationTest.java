@@ -17,29 +17,37 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doAnswer;
 
 /**
  * What a payment becomes once the ledger has answered, and how a stuck payment is picked up again.
  */
-@SpringBootTest(properties = "spring.datasource.hikari.connection-init-sql=SET lock_timeout = '3s'") // blocked = fail, not hang
+@SpringBootTest(properties = {
+        "spring.datasource.hikari.connection-init-sql=SET lock_timeout = '3s'", // blocked = fail, not hang
+        "app.kafka.retry-max-interval-ms=200"
+})
 class LedgerResultIntegrationTest extends AbstractIntegrationTest {
 
     private static final String TOPIC = "transaction.response";
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
 
-    @Autowired
+    @MockitoSpyBean
     private PaymentRepository paymentRepository;
     @Autowired
     private PaymentRecoveryScheduler recoveryScheduler;
@@ -114,6 +122,59 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void bankStatusUnavailable_keepsTheFundsReservedUntilTheBankAnswers() throws Exception {
+        wireMock.stubFor(get(urlPathMatching("/mock-bank/status/.*")).willReturn(serverError()));
+
+        assertPaidByRecoveryOnceTheBankAnswers();
+    }
+
+    @Test
+    void bankPaysButTheAnswerIsLost_doesNotReleaseTheFunds() throws Exception {
+        wireMock.stubFor(get(urlPathMatching("/mock-bank/status/.*")).willReturn(okJson(
+                "{\"status\": \"NOT_FOUND\", \"reasonCode\": \"UNKNOWN\"}")));
+        wireMock.stubFor(WireMock.post("/mock-bank/pay").willReturn(bankApproved().withFixedDelay(3_500)));
+
+        assertPaidByRecoveryOnceTheBankAnswers();
+    }
+
+    @Test
+    void bankStillWorkingOnIt_isAskedAgainByRecovery() throws Exception {
+        wireMock.stubFor(get(urlPathMatching("/mock-bank/status/.*")).willReturn(okJson(
+                "{\"status\": \"PENDING\", \"reasonCode\": \"WAIT\"}")));
+
+        assertPaidByRecoveryOnceTheBankAnswers();
+    }
+
+    @Test
+    void resultThatKeepsFailing_isRetriedUntilItWorks() throws Exception {
+        UUID paymentId = savePayment(PaymentType.TRANSFER, PaymentStatus.AUTHORIZED);
+        Payment saved = reload(paymentId);
+        AtomicInteger failures = new AtomicInteger();
+        // More failures than the 10 attempts after which Spring Kafka skips a record by default
+        doAnswer(_ -> {
+            if (failures.incrementAndGet() <= 12) {
+                throw new TransientDataAccessResourceException("database down");
+            }
+            return Optional.of(saved);
+        }).when(paymentRepository).findById(paymentId);
+
+        publishResult(paymentId, "TRANSFER", "POSTED", "SUCCESS");
+
+        Awaitility.await().atMost(TIMEOUT).untilAsserted(() -> assertThat(statusInDb(paymentId)).isEqualTo("COMPLETED"));
+    }
+
+    @Test
+    void unusableResults_doNotBlockTheOnesBehindThem() throws Exception {
+        UUID paymentId = savePayment(PaymentType.TRANSFER, PaymentStatus.AUTHORIZED);
+
+        kafkaTemplate.send(TOPIC, "ledger-result-test", "{ not json").get();
+        publishResult(UUID.randomUUID(), "TRANSFER", "POSTED", "SUCCESS");
+        publishResult(paymentId, "TRANSFER", "POSTED", "SUCCESS");
+
+        awaitStatus(paymentId, PaymentStatus.COMPLETED);
+    }
+
+    @Test
     void lateOrRepeatedResult_doesNotChangeAFinishedPayment() throws Exception {
         UUID finished = savePayment(PaymentType.TRANSFER, PaymentStatus.COMPLETED);
         UUID marker = savePayment(PaymentType.TRANSFER, PaymentStatus.AUTHORIZED);
@@ -148,10 +209,44 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
                 "SELECT COUNT(*) FROM outbox_events WHERE payload->'payload'->>'status' = 'POSTED'", Integer.class)).isZero();
     }
 
+    /**
+     * Reserves a withdrawal while the bank gives no clear answer, then lets the bank report it as paid. Risk refuses
+     * everything meanwhile, which must not matter once the bank has been asked to pay.
+     */
+    private void assertPaidByRecoveryOnceTheBankAnswers() throws Exception {
+        stubRisk("REJECTED");
+        UUID paymentId = savePayment(PaymentType.WITHDRAWAL, PaymentStatus.PENDING);
+        UUID marker = savePayment(PaymentType.TRANSFER, PaymentStatus.AUTHORIZED);
+
+        publishResult(paymentId, "WITHDRAWAL_RESERVE", "POSTED", "SUCCESS");
+        publishResult(marker, "TRANSFER", "POSTED", "SUCCESS");
+        awaitStatus(marker, PaymentStatus.COMPLETED);
+
+        assertThat(reload(paymentId).getStatus()).isEqualTo(PaymentStatus.PENDING);
+        assertOutboxCount(0);
+
+        wireMock.stubFor(get(urlPathMatching("/mock-bank/status/.*")).willReturn(bankApproved()));
+        makeStale(paymentId);
+        recoveryScheduler.recoverStuckPayment();
+
+        Payment recovered = reload(paymentId);
+        assertThat(recovered.getStatus()).isEqualTo(PaymentStatus.AUTHORIZED);
+        assertOutboxPayloadStatusBySenderAndType(recovered.getUserId(), PaymentType.WITHDRAWAL, "POSTED", 1);
+        assertOutboxCount(1);
+    }
+
     private UUID saveStuckPayment(PaymentStatus status) {
         UUID paymentId = savePayment(PaymentType.TRANSFER, status);
-        jdbcTemplate.update("UPDATE payments SET updated_at = LOCALTIMESTAMP - INTERVAL '1 day' WHERE id = ?", paymentId);
+        makeStale(paymentId);
         return paymentId;
+    }
+
+    private void makeStale(UUID paymentId) {
+        jdbcTemplate.update("UPDATE payments SET updated_at = LOCALTIMESTAMP - INTERVAL '1 day' WHERE id = ?", paymentId);
+    }
+
+    private String statusInDb(UUID paymentId) {
+        return jdbcTemplate.queryForObject("SELECT status FROM payments WHERE id = ?", String.class, paymentId);
     }
 
     private UUID savePayment(PaymentType type, PaymentStatus status) {

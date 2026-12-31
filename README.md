@@ -139,6 +139,8 @@ sequenceDiagram
         Pay ->> DB_P: Update Payment (AUTHORIZED) & Outbox Event
     else Status = DECLINED
         Pay ->> DB_P: Update Payment (FAILED) & Outbox Event
+    else No answer or still PENDING
+        Note over Pay: Funds stay reserved, recovery asks the bank again
     end
 
     Note over Pay, Ledger: Phase 3 - Final Settlement
