@@ -53,8 +53,8 @@ It models real-world constraints like:
 
 | Layer  |                Strategy                |
 |--------|:--------------------------------------:|
-| API    |        Redis ```SETNX``` locks         |
-| DB     |           Unique constraints           |
+| API    | Request fingerprint per key: a repeat returns the first payment, a different request is refused |
+| DB     | Unique (user, idempotency key) |
 | Ledger | Ledger + ``` ON CONFLICT DO NOTHING``` |
 
 ## Self-Healing Recovery
@@ -79,7 +79,7 @@ It models real-world constraints like:
 
 ```mermaid
 sequenceDiagram
-    participant User
+    participant GW as Gateway
     participant Pay as Payment Service
     participant Risk as Risk Engine
     participant DB_P as Payment DB (Outbox)
@@ -87,14 +87,13 @@ sequenceDiagram
     participant Redis
     participant Ledger as Ledger Service
     participant DB_L as Ledger DB
-    User ->> Pay: POST /payments/execute
+    GW ->> Pay: gRPC SubmitTransfer (user from the internal JWT)
     activate Pay
-    Pay ->> Redis: Acquire Idempotency Lock
+    Pay ->> DB_P: Insert Payment (PENDING), unique per user and idempotency key
     Pay ->> Risk: POST /evaluate
     Risk -->> Pay: 200 OK (APPROVED)
     Pay ->> DB_P: Save Payment (AUTHORIZED) & Outbox Event
-    Pay -->> User: 202 ACCEPTED
-    deactivate Pay
+    Note over GW, Pay: Waits up to max_wait_ms, then answers "pending"
     DB_P -->> Kafka: Debezium publishes 'transaction.request'
     Kafka ->> Ledger: Consume (Parallel)
     activate Ledger
@@ -109,6 +108,11 @@ sequenceDiagram
         Ledger ->> Redis: Sync Final Balance
     end
     deactivate Ledger
+    DB_L -->> Kafka: Debezium publishes 'transaction.response'
+    Kafka ->> Pay: Consume Ledger Response
+    Pay ->> DB_P: Update Payment (COMPLETED or FAILED)
+    Pay ->> Redis: Pub/Sub wake-up for the instance whose caller waits
+    Pay -->> GW: Result, read from the Payment DB
 ```
 
 ### 2. External Withdrawal (Saga Pattern)
@@ -127,7 +131,7 @@ sequenceDiagram
     Ledger ->> Ledger: Debit User, Credit Pending_Withdrawal
     Ledger ->> Kafka: Publish 'transaction.response'
     Note over Pay, Bank: Phase 2 - Bank Reconciliation
-    Kafka ->> Pay: Consume Ledger Response
+    Kafka ->> Pay: Consume Ledger Response (if rejected: Payment FAILED, bank not called)
     Pay ->> Bank: GET /status/{id}
 
     alt Status = NOT_FOUND
@@ -136,6 +140,8 @@ sequenceDiagram
         Pay ->> DB_P: Update Payment (AUTHORIZED) & Outbox Event
     else Status = DECLINED
         Pay ->> DB_P: Update Payment (FAILED) & Outbox Event
+    else No answer or still PENDING
+        Note over Pay: Funds stay reserved, recovery asks the bank again
     end
 
     Note over Pay, Ledger: Phase 3 - Final Settlement
@@ -160,14 +166,31 @@ sequenceDiagram
 * Handles:
     * request validation
     * idempotency
+    * velocity limits
     * external integrations
 * Produces **reliable outbox events**
 
 ### Tech
 
 * Spring Boot
-* AOP (Idempotency)
+* gRPC server, internal JWT per call
 * Kafka
+
+### Velocity Limits
+
+They limit what someone can do with a stolen session. Every window is rolling, and all values are properties
+(`app.velocity.*`).
+
+| Limit                                  |       Default        |
+|----------------------------------------|:--------------------:|
+| Transfers and withdrawals per user     | 10 within 10 minutes |
+| Total per user and currency            | 5,000 within 24 hours |
+| Total to a receiver, until 24 hours after a first transfer to them that completed | 1,000 |
+
+* A payment over a limit is refused, not held, and the account isn't locked: nobody could unlock it yet
+* Limits are checked under a lock per user, so sending many payments at once doesn't get around them
+* Repeating a request with its idempotency key doesn't count again; deposits don't count at all
+* Every refusal is logged with `SECURITY:` and counted in the metric `payments.velocity.refused`
 
 ### Data Model
 
@@ -201,7 +224,7 @@ sequenceDiagram
 
 * Accepts DPoP-bound opaque tokens and exchanges them for short-lived internal JWTs
 * Calls the internal services over gRPC
-* Serves balances; payments are next
+* Serves balances, transfers, deposits and withdrawals
 
 Design, error mapping and threat model: [gateway-service/README.md](gateway-service/README.md)
 

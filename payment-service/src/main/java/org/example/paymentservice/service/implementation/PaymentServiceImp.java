@@ -1,27 +1,27 @@
 package org.example.paymentservice.service.implementation;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.example.paymentservice.core.exception.DuplicatedRequestException;
+import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
 import org.example.paymentservice.core.exception.InvalidTransferException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
+import org.example.paymentservice.core.exception.VelocityLimitExceededException;
 import org.example.paymentservice.dto.PaymentRequest;
-import org.example.paymentservice.dto.event.TransactionStatus;
 import org.example.paymentservice.model.*;
 import org.example.paymentservice.repository.OutboxRepository;
 import org.example.paymentservice.repository.PaymentRepository;
-import org.example.paymentservice.service.OutboxService;
 import org.example.paymentservice.service.PaymentService;
-import org.example.paymentservice.service.RequestLockService;
+import org.example.paymentservice.service.RequestFingerprint;
 import org.example.paymentservice.service.strategy.PaymentStrategy;
+import org.example.paymentservice.service.velocity.VelocityLimiter;
 import org.example.paymentservice.simulator.riskengine.dto.RiskRequest;
 import org.example.paymentservice.simulator.riskengine.dto.RiskResponse;
 import org.example.paymentservice.simulator.riskengine.dto.RiskStatus;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
@@ -53,8 +53,8 @@ public class PaymentServiceImp implements PaymentService {
     private final TransactionTemplate tx;
     private final OutboxRepository outboxRepository;
     private final ObjectMapper objectMapper;
-    private final RequestLockService requestLockService;
-    private final OutboxService outboxService;
+    private final VelocityLimiter velocityLimiter;
+    private final MeterRegistry meterRegistry;
 
     private final Map<PaymentType, PaymentStrategy> strategyMap = new EnumMap<>(PaymentType.class);
 
@@ -84,10 +84,11 @@ public class PaymentServiceImp implements PaymentService {
     /**
      * Validates and orchestrates a new payment request end-to-end.
      *
-     * <p>Creates a pending payment row first, then performs risk screening and strategy execution.
+     * <p>Creates a pending payment row first, then performs risk screening and strategy execution. The row's unique
+     * key on user and idempotency key is what makes sure only one of several identical requests gets that far.
      */
     @Override
-    public void processPayment(UUID senderId, PaymentRequest request) {
+    public Payment processPayment(UUID senderId, PaymentRequest request) {
 
         PaymentStrategy strategy = strategyMap.get(request.type());
 
@@ -100,69 +101,121 @@ public class PaymentServiceImp implements PaymentService {
             throw new InvalidTransferException("You cannot transfer money to your own account.");
         }
 
-        UUID receiverId = (request.type() == PaymentType.DEPOSIT ||
-                request.type() == PaymentType.WITHDRAWAL) ? senderId : request.receiverId();
+        String fingerprint = RequestFingerprint.of(request);
 
-        log.info("Processing payment request for user: {} with idempotencyKey: {}", senderId, request.idempotencyKey());
+        Optional<Payment> existing =
+                paymentRepository.findByUserIdAndIdempotencyKey(senderId, request.idempotencyKey());
 
-        paymentRepository.findByIdempotencyKey(request.idempotencyKey()).ifPresent(_ -> {
-            log.warn("Payment already exists in the DB for key: {}", request.idempotencyKey());
-            throw new DuplicatedRequestException("Payment already processed with key: " + request.idempotencyKey());
-        });
+        if (existing.isPresent()) {
+            return repeated(existing.get(), fingerprint);
+        }
 
         Payment payment;
 
         try {
-            payment = tx.execute(_ -> {
-                Payment newPayment = Payment.builder()
-                        .userId(senderId)
-                        .receiverId(receiverId)
-                        .type(request.type())
-                        .idempotencyKey(request.idempotencyKey())
-                        .amount(request.amount())
-                        .currency(CurrencyType.valueOf(request.currency().toUpperCase()))
-                        .status(PaymentStatus.PENDING)
-                        .createdAt(LocalDateTime.now())
-                        .build();
+            Creation creation = tx.execute(_ -> create(senderId, request, fingerprint));
 
-                return paymentRepository.saveAndFlush(newPayment);
-            });
-
+            if (!creation.isNew()) {
+                return repeated(creation.payment(), fingerprint);
+            }
+            payment = creation.payment();
+        } catch (VelocityLimitExceededException e) {
+            log.warn("SECURITY: refused {} of {} {} by user {}, limit {} reached", request.type(), request.amount(),
+                    request.currency(), senderId, e.getLimit());
+            meterRegistry.counter("payments.velocity.refused", "limit", e.getLimit().name()).increment();
+            throw e;
         } catch (DataIntegrityViolationException e) {
-            if (isIdempotencyConstraintViolation(e)) {
-                log.warn("Concurrent duplicate payment blocked by DB constraint for key: {}", request.idempotencyKey());
-                throw new DuplicatedRequestException(request.idempotencyKey());
+            if (!isIdempotencyConstraintViolation(e)) {
+                throw e;
             }
 
-            log.error("Database integrity violation while persisting initial payment record.");
-            throw e;
+            // An identical request was faster. Postgres made us wait for its commit, so its row is visible now.
+            return repeated(
+                    paymentRepository.findByUserIdAndIdempotencyKey(senderId, request.idempotencyKey()).orElseThrow(() -> e),
+                    fingerprint);
         }
 
-        try {
-            RiskResponse riskResult = checkRisk(senderId, request);
-            if (riskResult.status() == RiskStatus.REJECTED) {
-                handleRiskFailure(payment, riskResult.reason());
-                return;
-            }
+        log.info("Processing {} {} of user {}", request.type(), payment.getId(), senderId);
 
-            if (riskResult.status() == RiskStatus.MANUAL_REVIEW) {
-                handleManualReview(payment, riskResult.reason());
-                return;
-            }
+        RiskResponse riskResult = checkRisk(senderId, request);
 
-            strategy.execute(payment, request);
-        } catch (Exception e) {
-            log.error("Payment processing business logic failed for key: {}. Releasing Redis lock", request.idempotencyKey(), e);
-            throw e;
+        switch (riskResult.status()) {
+            case REJECTED -> handleRiskFailure(payment, riskResult.reason());
+            case MANUAL_REVIEW -> handleManualReview(payment, riskResult.reason());
+            case APPROVED -> strategy.execute(payment, request);
         }
 
+        // Read again: a strategy may have saved the payment in several steps, or the ledger may have answered already
+        return paymentRepository.findById(payment.getId())
+                .orElseThrow(() -> new PaymentNotFoundException(payment.getId()));
+    }
+
+    @Override
+    public Payment getPayment(UUID callerId, UUID paymentId) {
+        Payment payment = paymentRepository.findById(paymentId)
+                .orElseThrow(() -> new PaymentNotFoundException(paymentId));
+
+        if (!payment.getUserId().equals(callerId)) {
+            // Ids are random, so nobody gets here by a typo. The caller must not learn that the payment exists.
+            log.warn("SECURITY: user {} asked for payment {} of another user", callerId, paymentId);
+            throw new PaymentNotFoundException(paymentId);
+        }
+
+        return payment;
+    }
+
+    private record Creation(Payment payment, boolean isNew) {
+    }
+
+    private Creation create(UUID senderId, PaymentRequest request, String fingerprint) {
+        if (velocityLimiter.appliesTo(request.type())) {
+            velocityLimiter.lock(senderId);
+
+            // While we waited for the lock, an identical request may have been saved. That one must be returned, and
+            // not be counted against this one.
+            Optional<Payment> existing =
+                    paymentRepository.findByUserIdAndIdempotencyKey(senderId, request.idempotencyKey());
+            if (existing.isPresent()) {
+                return new Creation(existing.get(), false);
+            }
+
+            velocityLimiter.check(senderId, request);
+        }
+
+        return new Creation(paymentRepository.saveAndFlush(newPayment(senderId, request, fingerprint)), true);
+    }
+
+    private static Payment newPayment(UUID senderId, PaymentRequest request, String fingerprint) {
+        boolean external = request.type() == PaymentType.DEPOSIT || request.type() == PaymentType.WITHDRAWAL;
+
+        return Payment.builder()
+                .userId(senderId)
+                .receiverId(external ? senderId : request.receiverId())
+                .type(request.type())
+                .idempotencyKey(request.idempotencyKey())
+                .requestFingerprint(fingerprint)
+                .amount(request.amount())
+                .currency(CurrencyType.valueOf(request.currency()))
+                .status(PaymentStatus.PENDING)
+                .createdAt(LocalDateTime.now())
+                .build();
+    }
+
+    private static Payment repeated(Payment existing, String fingerprint) {
+        if (!existing.getRequestFingerprint().equals(fingerprint)) {
+            log.warn("User {} reused the idempotency key of payment {} for a different request",
+                    existing.getUserId(), existing.getId());
+            throw new IdempotencyKeyReusedException();
+        }
+
+        return existing;
     }
 
     /**
-     * Retries processing for payments marked as recoverable.
+     * Retries processing for payments marked as recoverable. Deliberately not transactional: what is saved before a
+     * bank call must be committed before it, and no connection should be held while waiting for the bank.
      */
     @Override
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void resumeProcessing(UUID paymentId) {
 
         Payment payment = paymentRepository.findById(paymentId)
@@ -181,8 +234,21 @@ public class PaymentServiceImp implements PaymentService {
                 .findFirst()
                 .orElseThrow(() -> new UnsupportedOperationException("Strategy not supported"));
 
+        // The bank may have paid already, so it is too late for a risk decision
+        if (payment.isBankStepStarted()) {
+            strategy.execute(payment, request);
+            return;
+        }
+
         RiskResponse riskResult = checkRisk(payment.getUserId(), request);
         log.info("Rechecked risk result for payment {}: {}", payment.getId(), riskResult.status());
+
+        // The ledger may be reserving a stuck withdrawal right now, so it can't simply be failed
+        if (riskResult.status() == RiskStatus.MANUAL_REVIEW ||
+                (riskResult.status() == RiskStatus.REJECTED && payment.getType() == PaymentType.WITHDRAWAL)) {
+            handleManualReview(payment, riskResult.reason());
+            return;
+        }
 
         if (riskResult.status() == RiskStatus.REJECTED) {
             handleRiskFailure(payment, riskResult.reason());
@@ -193,7 +259,8 @@ public class PaymentServiceImp implements PaymentService {
     }
 
     /**
-     * Claims stale pending payments and marks them as RECOVERING.
+     * Claims stale payments and marks them as RECOVERING. The claim must be committed before
+     * {@link #resumeProcessing} runs: that uses its own transactions and would wait forever on the claimed rows.
      */
     @Transactional
     public List<UUID> claimStuckPayments(int batchSize) {
@@ -216,9 +283,7 @@ public class PaymentServiceImp implements PaymentService {
 
     private boolean isIdempotencyConstraintViolation(DataIntegrityViolationException e) {
         String rootMessage = e.getMostSpecificCause().getMessage();
-        // '23505' is the Postgres SQLState for unique violation
-        return rootMessage != null &&
-                (rootMessage.contains("23505") || rootMessage.contains("uc_payments_idempotency_key"));
+        return rootMessage != null && rootMessage.contains("uc_payments_user_id_idempotency_key");
     }
 
     /**
@@ -240,18 +305,16 @@ public class PaymentServiceImp implements PaymentService {
     }
 
     /**
-     * Marks payment as failed due to risk rejection and releases idempotency lock.
+     * Marks payment as failed due to risk rejection. The ledger is not told: it has
+     * not heard of the payment yet.
      */
     private void handleRiskFailure(Payment payment, String reason) {
         tx.executeWithoutResult(_ -> {
             payment.setStatus(PaymentStatus.FAILED);
+            payment.setFailureReason(FailureReason.REFUSED);
             payment.setErrorMessage("Risk rejected: " + reason);
             paymentRepository.save(payment);
-
-            outboxService.saveOutboxEvent(payment, TransactionStatus.FAILED, payment.getErrorMessage());
         });
-
-        requestLockService.release(payment.getIdempotencyKey());
     }
 
     /**
@@ -260,20 +323,22 @@ public class PaymentServiceImp implements PaymentService {
     private void handleManualReview(Payment payment, String reason) {
         log.warn("Payment {} flagged for MANUAL REVIEW: {}", payment.getId(), reason);
 
-        payment.setStatus(PaymentStatus.MANUAL_REVIEW);
-        payment.setErrorMessage(reason);
-        payment.setUpdatedAt(LocalDateTime.now());
-        paymentRepository.save(payment);
+        tx.executeWithoutResult(_ -> {
+            payment.setStatus(PaymentStatus.MANUAL_REVIEW);
+            payment.setErrorMessage(reason);
+            payment.setUpdatedAt(LocalDateTime.now());
+            paymentRepository.save(payment);
 
-        //TODO: implement a way to handle the payments manually
-        outboxRepository.save(
-                OutboxEvent.builder()
-                        .aggregateId(payment.getId().toString())
-                        .eventType(payment.getType())
-                        .payload(objectMapper.writeValueAsString(payment))
-                        .createdAt(Instant.now())
-                        .build()
-        );
+            //TODO: implement a way to handle the payments manually
+            outboxRepository.save(
+                    OutboxEvent.builder()
+                            .aggregateId(payment.getId().toString())
+                            .eventType(payment.getType())
+                            .payload(objectMapper.writeValueAsString(payment))
+                            .createdAt(Instant.now())
+                            .build()
+            );
+        });
     }
 
 }

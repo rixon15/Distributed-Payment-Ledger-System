@@ -122,6 +122,29 @@ class TransferBoundaryIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void failedPayment_transfer_isRejectedAndNoMutation() {
+        BigDecimal senderOriginalBalance = accountBalance(userAId, CurrencyType.USD);
+        BigDecimal receiverOriginalBalance = accountBalance(userBId, CurrencyType.USD);
+
+        TransactionInitiatedEvent event = transferEvent(
+                UUID.randomUUID(),
+                userAId,
+                userBId,
+                new BigDecimal("10.0000"),
+                CurrencyType.USD,
+                TransactionStatus.FAILED
+        );
+
+        publishTransactionRequest(event);
+        awaitTerminalState(event.referenceId(), WAIT_TIMEOUT);
+
+        assertTransactionStatus(event.referenceId(), TransactionStatus.REJECTED_VALIDATION, TransactionType.TRANSFER);
+        assertNoPostingsForReference(event.referenceId());
+        assertThat(accountBalance(userAId, CurrencyType.USD)).isEqualByComparingTo(senderOriginalBalance);
+        assertThat(accountBalance(userBId, CurrencyType.USD)).isEqualByComparingTo(receiverOriginalBalance);
+    }
+
+    @Test
     void zeroAmount_transfer_isRejectedAndNoMutation() {
         BigDecimal senderOriginalBalance = accountBalance(userAId, CurrencyType.USD);
         BigDecimal receiverOriginalBalance = accountBalance(userBId, CurrencyType.USD);
@@ -268,6 +291,17 @@ class TransferBoundaryIntegrationTest extends AbstractIntegrationTest {
             BigDecimal amount,
             CurrencyType currencyType
     ) {
+        return transferEvent(referenceId, debitAccountId, creditAccountId, amount, currencyType, TransactionStatus.POSTED);
+    }
+
+    private TransactionInitiatedEvent transferEvent(
+            UUID referenceId,
+            UUID debitAccountId,
+            UUID creditAccountId,
+            BigDecimal amount,
+            CurrencyType currencyType,
+            TransactionStatus payloadStatus
+    ) {
         return new TransactionInitiatedEvent(
                 UUID.randomUUID(),
                 TransactionType.TRANSFER,
@@ -278,7 +312,7 @@ class TransferBoundaryIntegrationTest extends AbstractIntegrationTest {
                         creditAccountId,
                         amount,
                         currencyType,
-                        TransactionStatus.PENDING,
+                        payloadStatus,
                         "Test transaction",
                         Instant.now(),
                         null

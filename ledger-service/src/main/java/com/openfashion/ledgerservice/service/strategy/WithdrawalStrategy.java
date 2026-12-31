@@ -1,11 +1,14 @@
 package com.openfashion.ledgerservice.service.strategy;
 
+import com.openfashion.ledgerservice.core.exceptions.MissingReserveException;
 import com.openfashion.ledgerservice.dto.TransactionRequest;
 import com.openfashion.ledgerservice.dto.event.TransactionInitiatedEvent;
 import com.openfashion.ledgerservice.dto.event.TransactionPayload;
 import com.openfashion.ledgerservice.model.CurrencyType;
+import com.openfashion.ledgerservice.model.TransactionStatus;
 import com.openfashion.ledgerservice.model.TransactionType;
 import com.openfashion.ledgerservice.repository.AccountRepository;
+import com.openfashion.ledgerservice.repository.TransactionRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
@@ -24,8 +27,11 @@ import java.math.BigDecimal;
 @Slf4j
 public class WithdrawalStrategy extends LedgerStrategy {
 
-    public WithdrawalStrategy(AccountRepository accountRepository) {
+    private final TransactionRepository transactionRepository;
+
+    public WithdrawalStrategy(AccountRepository accountRepository, TransactionRepository transactionRepository) {
         super(accountRepository);
+        this.transactionRepository = transactionRepository;
     }
 
 
@@ -61,7 +67,8 @@ public class WithdrawalStrategy extends LedgerStrategy {
      * Converts withdrawal payload status into a concrete posting leg and resolves accounts:
      * reserve: user -> PENDING_WITHDRAWAL,
      * settle: PENDING_WITHDRAWAL -> WORLD_LIQUIDITY,
-     * release: PENDING_WITHDRAWAL -> user.
+     * release: PENDING_WITHDRAWAL -> user, only if the reserve was posted. Otherwise it would pay the user out of
+     * other users' reserved funds. Events of one user are consumed in order, so the reserve is in Postgres by then.
      */
     @Override
     public TransactionRequest mapToRequest(TransactionInitiatedEvent event) {
@@ -91,6 +98,9 @@ public class WithdrawalStrategy extends LedgerStrategy {
             }
             case FAILED -> {
                 log.info("Mapping Withdrawal Release Phase for {}", event.referenceId());
+                transactionRepository.findByReferenceIdAndType(event.referenceId(), TransactionType.WITHDRAWAL_RESERVE)
+                        .filter(reserve -> reserve.getStatus() == TransactionStatus.POSTED)
+                        .orElseThrow(() -> new MissingReserveException(event.referenceId()));
                 request.setType(TransactionType.WITHDRAWAL_RELEASE);
                 request.setDebitAccountId(resolveSystemAccount(PENDING_WITHDRAWAL_ACC, currencyType));
                 request.setCreditAccountId(resolveUserAccount(payload.senderId(), currencyType));

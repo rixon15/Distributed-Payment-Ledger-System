@@ -27,6 +27,8 @@ import org.example.grpc.ledger.ListBalanceResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
@@ -95,7 +97,7 @@ class LedgerControllerIntegrationTest {
                 .build();
 
         GatewayProperties properties = new GatewayProperties(
-                PUBLIC_BASE_URL, Map.of("ledger-service", List.of("/balance")));
+                PUBLIC_BASE_URL, Map.of("ledger-service", List.of("/v1/balance")));
 
         mockMvc = MockMvcBuilders.standaloneSetup(new LedgerController(stub))
                 .setControllerAdvice(new GatewayExceptionHandler())
@@ -131,14 +133,14 @@ class LedgerControllerIntegrationTest {
         performAuthenticatedGetBalance().andExpect(status().isOk());
 
         verify(phantomTokenResolver).resolve(captor.capture());
-        assertThat(captor.getValue().httpUri()).isEqualTo(PUBLIC_BASE_URL + "/balance");
+        assertThat(captor.getValue().httpUri()).isEqualTo(PUBLIC_BASE_URL + "/v1/balance");
         assertThat(captor.getValue().httpMethod()).isEqualTo("GET");
         assertThat(captor.getValue().audience()).isEqualTo("ledger-service");
     }
 
     @Test
     void getBalance_rejectsRequest_whenAuthorizationHeaderMissing() throws Exception {
-        mockMvc.perform(get("/balance")
+        mockMvc.perform(get("/v1/balance")
                         .param("currency", "USD")
                         .header("DPoP", "dpop-proof-jwt"))
                 .andExpect(status().isUnauthorized())
@@ -202,14 +204,14 @@ class LedgerControllerIntegrationTest {
     void balanceWithoutCurrency_listsEveryBalance() throws Exception {
         when(phantomTokenResolver.resolve(any())).thenReturn(new InternalToken("ledger-service", "resolved-jwt-value"));
 
-        mockMvc.perform(get("/balance")
+        mockMvc.perform(get("/v1/balance")
                         .header("Authorization", "DPoP opaque-token")
                         .header("DPoP", "dpop-proof-jwt"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.balances.length()").value(2))
                 .andExpect(jsonPath("$.balances[0].currency").value("EUR"))
                 .andExpect(jsonPath("$.balances[1].status").value("CLOSED"))
-                .andExpect(jsonPath("$.balances[1].updatedAt").isEmpty());
+                .andExpect(jsonPath("$.balances[1].updatedAt").doesNotExist());
     }
 
     @Test
@@ -221,6 +223,17 @@ class LedgerControllerIntegrationTest {
                 .andExpect(status().isNotFound())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
                 .andExpect(jsonPath("$.detail").doesNotExist());
+    }
+
+    /** The last two exist in the protobuf enum, where the last one can't even be sent. */
+    @ParameterizedTest
+    @ValueSource(strings = {"GBP", "", "CURRENCY_TYPE_UNSPECIFIED", "UNRECOGNIZED"})
+    void getBalance_unknownCurrencyIs400(String currency) throws Exception {
+        when(phantomTokenResolver.resolve(any())).thenReturn(new InternalToken("ledger-service", "resolved-jwt-value"));
+
+        mockMvc.perform(get("/v1/balance").param("currency", currency)
+                        .header("Authorization", "DPoP opaque-token").header("DPoP", "proof"))
+                .andExpect(status().isBadRequest());
     }
 
     @Test
@@ -244,7 +257,7 @@ class LedgerControllerIntegrationTest {
     }
 
     private ResultActions performAuthenticatedGetBalance() throws Exception {
-        return mockMvc.perform(get("/balance")
+        return mockMvc.perform(get("/v1/balance")
                 .param("currency", "USD")
                 .header("Authorization", "DPoP opaque-token")
                 .header("DPoP", "dpop-proof-jwt"));

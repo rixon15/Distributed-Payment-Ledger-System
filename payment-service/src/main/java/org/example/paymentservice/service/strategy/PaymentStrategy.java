@@ -44,17 +44,21 @@ public abstract class PaymentStrategy {
     public abstract void execute(Payment payment, PaymentRequest request);
 
     /**
-     * Marks payment failed and emits failure outbox event.
+     * Marks payment failed because of the bank. Only a withdrawal tells the ledger, which then releases the reserved
+     * funds. For every other type the ledger has not heard of the payment yet, so there is nothing to undo.
      */
     protected void handleFailure(Payment payment, String internalReason, String userMessage) {
         log.warn("Payment {} failed: {}", payment.getId(), internalReason);
 
         tx.executeWithoutResult(_ -> {
             payment.setStatus(PaymentStatus.FAILED);
+            payment.setFailureReason(FailureReason.DECLINED_BY_BANK);
             payment.setErrorMessage(internalReason);
             paymentRepository.save(payment);
 
-            outboxService.saveOutboxEvent(payment, TransactionStatus.FAILED, userMessage);
+            if (payment.getType() == PaymentType.WITHDRAWAL) {
+                outboxService.saveOutboxEvent(payment, TransactionStatus.FAILED, userMessage);
+            }
         });
     }
 
@@ -79,11 +83,14 @@ public abstract class PaymentStrategy {
 
     /**
      * Reconciliation helper that transitions payment based on bank status.
+     *
+     * <p>Only an explicit answer ends the payment. No answer (timeout, 5xx) says nothing about whether the bank paid,
+     * so the payment is left as it is and {@code PaymentRecoveryScheduler} asks again. That is safe because the bank
+     * deduplicates on the payment id.
      */
     protected void reconcileWithBank(Payment payment, BankPaymentResponse bankResult, String bankUrl, int retryCount) {
         if (bankResult == null) {
-            log.error("Bank reconciliation failed: null response (likely HTTP 5xx or timeout) for payment {}", payment.getId());
-            handleFailure(payment, "Bank Service Unavailable", "Failed to reach bank service");
+            log.error("No answer from the bank for payment {}. Outcome unknown, recovery will ask again.", payment.getId());
             return;
         }
 
@@ -94,7 +101,7 @@ public abstract class PaymentStrategy {
             }
             case DECLINED -> {
                 log.warn("Bank Status DECLINED: Failing payment {}", payment.getId());
-                handleFailure(payment, "Bank Declined", bankResult.reasonCode());
+                handleFailure(payment, "Bank Declined: " + bankResult.reasonCode(), bankResult.reasonCode());
             }
             case PENDING ->
                     log.info("Bank Status PENDING: No action taken for {}. Will retry inquiry.", payment.getId());
@@ -118,10 +125,41 @@ public abstract class PaymentStrategy {
         reconcileWithBank(payment, bankResult, bankUrl, 0);
     }
 
+    /**
+     * Continues a payment whose bank step has started: finds out what the bank did, and asks it to pay only if it has
+     * never heard of the payment. Any failure leaves the payment for the next recovery run.
+     */
+    protected void askBankForOutcome(Payment payment, String bankUrl) {
+        try {
+            BankPaymentResponse outcome = restClient.get()
+                    .uri(bankUrl + "/status/" + payment.getId())
+                    .retrieve()
+                    .body(BankPaymentResponse.class);
+
+            reconcileWithBank(payment, outcome, bankUrl);
+        } catch (Exception e) {
+            log.error("Reconciliation inquiry failed for payment {}. Retrying later.", payment.getId(), e);
+        }
+    }
+
+    /**
+     * The user's account or card as the bank knows it.
+     */
+    protected String bankAccountOf(Payment payment) {
+        return "EXT-ACCT-" + payment.getUserId();
+    }
+
+    /**
+     * Asks the bank to move the money. Repeating this is safe, because the payment id identifies it.
+     */
+    protected void requestBankPayment(Payment payment, String bankUrl) {
+        executeNewPayment(payment, bankUrl, 1);
+    }
+
     private void executeNewPayment(Payment payment, String bankUrl, int retryCount) {
         BankPaymentRequest bankRequest = new BankPaymentRequest(
                 payment.getId(),
-                "EXT-ACCT-" + payment.getUserId(),
+                bankAccountOf(payment),
                 payment.getAmount(),
                 payment.getCurrency().getCode()
         );
@@ -136,9 +174,7 @@ public abstract class PaymentStrategy {
             // After the POST, we use the same reconciliation logic
             reconcileWithBank(payment, response, bankUrl, retryCount);
         } catch (Exception e) {
-            log.error("POST /pay failed for payment {}: {}", payment.getId(), e.getMessage());
-            handleFailure(payment, "Bank API Error: " + e.getClass().getSimpleName(),
-                    "Bank service unreachable or malformed response");
+            log.error("POST /pay failed for payment {}. Outcome unknown, recovery will ask again.", payment.getId(), e);
         }
     }
 }

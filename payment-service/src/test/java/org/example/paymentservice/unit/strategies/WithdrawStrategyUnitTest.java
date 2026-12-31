@@ -119,29 +119,24 @@ class WithdrawStrategyUnitTest {
         strategy.reconcilePaymentWithBank(payment);
 
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).isEqualTo("Bank Declined");
+        assertThat(payment.getErrorMessage()).isEqualTo("Bank Declined: INSUFFICIENT_FUNDS");
         verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "INSUFFICIENT_FUNDS");
     }
 
     @Test
-    void reconcilePaymentWithBank_shouldFailWhenBankStatusIsNull() {
-        stubTxAndPaymentSave();
-
+    void reconcilePaymentWithBank_shouldLeavePaymentPendingWhenBankStatusIsNull() {
         Payment payment = samplePayment();
 
         stubBankStatusGet(payment.getId().toString(), null);
 
         strategy.reconcilePaymentWithBank(payment);
 
-        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).isEqualTo("Bank Service Unavailable");
-        verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "Failed to reach bank service");
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
+        verifyNoInteractions(paymentRepository, outboxService);
     }
 
     @Test
-    void reconcilePaymentWithBank_shouldNotThrowWhenBankGetThrowsAndShouldFailViaNullPath() {
-        stubTxAndPaymentSave();
-
+    void reconcilePaymentWithBank_shouldLeavePaymentPendingWhenBankGetThrows() {
         Payment payment = samplePayment();
 
         when(restClient.get()).thenReturn(requestHeadersUriSpec);
@@ -150,9 +145,22 @@ class WithdrawStrategyUnitTest {
 
         strategy.reconcilePaymentWithBank(payment);
 
-        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).isEqualTo("Bank Service Unavailable");
-        verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "Failed to reach bank service");
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
+        verifyNoInteractions(paymentRepository, outboxService);
+    }
+
+    @Test
+    void execute_shouldContinueWithTheBankWhenFundsAreReserved() {
+        stubTxAndPaymentSave();
+        Payment payment = samplePayment();
+        payment.setBankStepStarted(true);
+        stubBankStatusGet(payment.getId().toString(),
+                new BankPaymentResponse(UUID.randomUUID(), BankPaymentStatus.APPROVED, "OK"));
+
+        strategy.execute(payment, sampleRequest());
+
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.AUTHORIZED);
+        verify(outboxService).saveOutboxEvent(payment, TransactionStatus.POSTED, null);
     }
 
     private void stubTxAndPaymentSave() {

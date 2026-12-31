@@ -1,32 +1,24 @@
 package org.example.paymentservice.dto;
 
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotNull;
-import jakarta.validation.constraints.Positive;
-import org.example.paymentservice.core.validation.ValidPaymentRequest;
 import org.example.paymentservice.model.PaymentType;
 
 import java.math.BigDecimal;
 import java.util.UUID;
 
 /**
- * API request contract for starting payment execution.
+ * A payment the caller asks for, already validated by the gRPC layer.
  *
- * <p>Validated at controller boundary and further constrained by
- * {@code @ValidPaymentRequest} for cross-field rules.
- *
- * @param receiverId destination user for transfer-like operations
- * @param idempotencyKey client-provided request deduplication key
+ * @param receiverId destination user, only for transfer-like operations
+ * @param idempotencyKey client-provided deduplication key, unique per user
  * @param type payment business type
- * @param amount requested amount
+ * @param amount requested amount, at most 4 decimals
  * @param currency ISO currency code string
  */
-@ValidPaymentRequest
 public record PaymentRequest(
         UUID receiverId,
-        @NotBlank String idempotencyKey,
-        @NotNull PaymentType type,
-        @NotNull @Positive BigDecimal amount,
-        @NotBlank String currency
+        String idempotencyKey,
+        PaymentType type,
+        BigDecimal amount,
+        String currency
 ) {
 }

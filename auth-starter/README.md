@@ -5,7 +5,7 @@ caller to service code. Built for the internal hop of a phantom-token architectu
 DPoP-bound tokens; the gateway resolves them at the edge and forwards a signed, single-audience JWT to the service it
 calls. This starter is what the called service uses to check that JWT.
 
-Consumed by `ledger-service`; `payment-service` follows with the gateway's write path. Java 25, Spring Boot 4.0,
+Consumed by `ledger-service` and `payment-service`. Java 25, Spring Boot 4.0,
 Spring gRPC 1.0, Nimbus JOSE + JWT 10.4.
 
 ## How it works

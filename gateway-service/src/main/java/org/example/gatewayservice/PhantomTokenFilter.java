@@ -16,6 +16,7 @@ import org.example.gatewayservice.auth.TokenResolutionRequest;
 import org.example.gatewayservice.auth.exception.DpopValidationException;
 import org.example.gatewayservice.auth.exception.TokenResolutionException;
 import org.example.gatewayservice.core.config.GatewayProperties;
+import org.example.gatewayservice.grpc.CircuitOpenException;
 import org.example.gatewayservice.routing.RouteAudienceResolver;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpHeaders;
@@ -29,6 +30,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.net.URI;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 @Slf4j
 @Component
@@ -98,7 +100,13 @@ public class PhantomTokenFilter extends OncePerRequestFilter {
             writeProblem(request, response, HttpStatus.UNAUTHORIZED, "Invalid access token", CHALLENGE_INVALID_TOKEN);
             return;
         } catch (StatusRuntimeException e) {
-            log.warn("Authorization service call failed with {}", e.getStatus());
+            OptionalLong retryAfter = CircuitOpenException.retryAfterSeconds(e.getStatus());
+
+            if (retryAfter.isPresent()) {
+                response.setHeader(HttpHeaders.RETRY_AFTER, Long.toString(retryAfter.getAsLong()));
+            } else {
+                log.warn("Authorization service call failed with {}", e.getStatus());
+            }
             writeProblem(request, response, authServiceFailureStatus(e.getStatus().getCode()), null, null);
             return;
         } catch (DataAccessException e) {

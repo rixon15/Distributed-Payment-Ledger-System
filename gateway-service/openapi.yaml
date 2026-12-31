@@ -1,0 +1,690 @@
+openapi: 3.1.0
+info:
+  description: |-
+    Balances, transfers, deposits and withdrawals of the signed-in user. The user always comes from the access token, never from the request.
+
+    Errors are RFC 9457 problem details. Request bodies are read strictly: unknown fields, repeated fields and amounts sent as numbers are refused.
+  title: Payment gateway
+  version: v1
+servers:
+- description: Local
+  url: http://localhost:8080
+security:
+- accessToken: []
+  dpopProof: []
+paths:
+  /v1/balance:
+    get:
+      operationId: listBalances
+      parameters:
+      - description: "Without it the answer is a list of every account, closed ones\
+          \ included"
+        in: query
+        name: currency
+        schema:
+          type: string
+          enum:
+          - USD
+          - EUR
+          - RON
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - $ref: "#/components/schemas/BalanceResponse"
+                - $ref: "#/components/schemas/BalanceListResponse"
+          description: "One account, or the list if no currency was given"
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Invalid request
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The access token or the DPoP proof was refused
+          headers:
+            WWW-Authenticate:
+              description: Names which of the two was refused
+              schema:
+                type: string
+              style: simple
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The caller has no such account
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Unexpected failure
+        "502":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service gave an unexpected answer
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Temporarily unavailable
+          headers:
+            Retry-After:
+              description: "Seconds to wait, not always present"
+              schema:
+                type: integer
+              style: simple
+        "504":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service took too long
+      summary: "The caller's balance in one currency, or in all of them"
+      tags:
+      - ledger-controller
+  /v1/deposits:
+    post:
+      description: "A 500, 503 or 504 with the code `payment_outcome_unknown` means\
+        \ the payment may exist. Repeat the request with the same `Idempotency-Key`:\
+        \ it returns the payment or creates it. A new key could pay twice."
+      operationId: deposit
+      parameters:
+      - description: "A new random value for each payment the user wants to make,\
+          \ and the same one whenever that request is repeated. Visible ASCII characters\
+          \ only."
+        in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          type: string
+          maxLength: 255
+          minLength: 1
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CashRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmittedPaymentResponse"
+          description: "The payment has ended: `COMPLETED`, or `FAILED` with a `failureReason`"
+          headers:
+            Location:
+              description: The payment
+              schema:
+                type: string
+              style: simple
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmittedPaymentResponse"
+          description: Still `PENDING`; poll the `Location`
+          headers:
+            Location:
+              description: The payment
+              schema:
+                type: string
+              style: simple
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Invalid request
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The access token or the DPoP proof was refused
+          headers:
+            WWW-Authenticate:
+              description: Names which of the two was refused
+              schema:
+                type: string
+              style: simple
+        "413":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The body is larger than any valid payment
+        "415":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The body is not `application/json`
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "`idempotency_key_reused`: the key belongs to a different request"
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "`payment_limit_reached`: nothing was saved, the key may be\
+            \ used again later"
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Unexpected failure
+        "502":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service gave an unexpected answer
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Temporarily unavailable
+          headers:
+            Retry-After:
+              description: "Seconds to wait, not always present"
+              schema:
+                type: integer
+              style: simple
+        "504":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service took too long
+      summary: Move money from the caller's bank to their balance
+      tags:
+      - payment-controller
+  /v1/payments/{id}:
+    get:
+      operationId: getPayment
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PaymentResponse"
+          description: The payment
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Invalid request
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The access token or the DPoP proof was refused
+          headers:
+            WWW-Authenticate:
+              description: Names which of the two was refused
+              schema:
+                type: string
+              style: simple
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "No such payment, or it belongs to someone else"
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Unexpected failure
+        "502":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service gave an unexpected answer
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Temporarily unavailable
+          headers:
+            Retry-After:
+              description: "Seconds to wait, not always present"
+              schema:
+                type: integer
+              style: simple
+        "504":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service took too long
+      summary: Look up one of the caller's own payments
+      tags:
+      - payment-controller
+  /v1/transfers:
+    post:
+      description: "A 500, 503 or 504 with the code `payment_outcome_unknown` means\
+        \ the payment may exist. Repeat the request with the same `Idempotency-Key`:\
+        \ it returns the payment or creates it. A new key could pay twice."
+      operationId: transfer
+      parameters:
+      - description: "A new random value for each payment the user wants to make,\
+          \ and the same one whenever that request is repeated. Visible ASCII characters\
+          \ only."
+        in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          type: string
+          maxLength: 255
+          minLength: 1
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmittedPaymentResponse"
+          description: "The payment has ended: `COMPLETED`, or `FAILED` with a `failureReason`"
+          headers:
+            Location:
+              description: The payment
+              schema:
+                type: string
+              style: simple
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmittedPaymentResponse"
+          description: Still `PENDING`; poll the `Location`
+          headers:
+            Location:
+              description: The payment
+              schema:
+                type: string
+              style: simple
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Invalid request
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The access token or the DPoP proof was refused
+          headers:
+            WWW-Authenticate:
+              description: Names which of the two was refused
+              schema:
+                type: string
+              style: simple
+        "413":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The body is larger than any valid payment
+        "415":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The body is not `application/json`
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "`idempotency_key_reused`: the key belongs to a different request"
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "`payment_limit_reached`: nothing was saved, the key may be\
+            \ used again later"
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Unexpected failure
+        "502":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service gave an unexpected answer
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Temporarily unavailable
+          headers:
+            Retry-After:
+              description: "Seconds to wait, not always present"
+              schema:
+                type: integer
+              style: simple
+        "504":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service took too long
+      summary: Pay another user
+      tags:
+      - payment-controller
+  /v1/withdrawals:
+    post:
+      description: "A 500, 503 or 504 with the code `payment_outcome_unknown` means\
+        \ the payment may exist. Repeat the request with the same `Idempotency-Key`:\
+        \ it returns the payment or creates it. A new key could pay twice."
+      operationId: withdraw
+      parameters:
+      - description: "A new random value for each payment the user wants to make,\
+          \ and the same one whenever that request is repeated. Visible ASCII characters\
+          \ only."
+        in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          type: string
+          maxLength: 255
+          minLength: 1
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CashRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmittedPaymentResponse"
+          description: "The payment has ended: `COMPLETED`, or `FAILED` with a `failureReason`"
+          headers:
+            Location:
+              description: The payment
+              schema:
+                type: string
+              style: simple
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubmittedPaymentResponse"
+          description: Still `PENDING`; poll the `Location`
+          headers:
+            Location:
+              description: The payment
+              schema:
+                type: string
+              style: simple
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Invalid request
+        "401":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The access token or the DPoP proof was refused
+          headers:
+            WWW-Authenticate:
+              description: Names which of the two was refused
+              schema:
+                type: string
+              style: simple
+        "413":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The body is larger than any valid payment
+        "415":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: The body is not `application/json`
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "`idempotency_key_reused`: the key belongs to a different request"
+        "429":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: "`payment_limit_reached`: nothing was saved, the key may be\
+            \ used again later"
+        "500":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Unexpected failure
+        "502":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service gave an unexpected answer
+        "503":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: Temporarily unavailable
+          headers:
+            Retry-After:
+              description: "Seconds to wait, not always present"
+              schema:
+                type: integer
+              style: simple
+        "504":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+          description: An internal service took too long
+      summary: Move money from the caller's balance to their bank
+      tags:
+      - payment-controller
+components:
+  schemas:
+    BalanceListResponse:
+      type: object
+      properties:
+        balances:
+          type: array
+          items:
+            $ref: "#/components/schemas/BalanceResponse"
+      required:
+      - balances
+    BalanceResponse:
+      type: object
+      properties:
+        accountId:
+          type: string
+        amount:
+          type: string
+        currency:
+          type: string
+        status:
+          type: string
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+      - accountId
+      - amount
+      - currency
+      - status
+    CashRequest:
+      type: object
+      properties:
+        amount:
+          type: string
+          pattern: "^(?=.*[1-9])\\d{1,15}(\\.\\d{1,4})?$"
+        currency:
+          type: string
+          pattern: ^(USD|EUR|RON)$
+      required:
+      - amount
+      - currency
+    FieldProblem:
+      type: object
+      properties:
+        field:
+          type: string
+        message:
+          type: string
+    PaymentResponse:
+      type: object
+      properties:
+        amount:
+          type: string
+        currency:
+          type: string
+        failureReason:
+          type: string
+        id:
+          type: string
+        receiverId:
+          type: string
+        status:
+          type: string
+          enum:
+          - PENDING
+          - COMPLETED
+          - FAILED
+          - REFUNDED
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+      - amount
+      - currency
+      - id
+      - receiverId
+      - status
+      - updatedAt
+    Problem:
+      type: object
+      description: RFC 9457 problem details
+      properties:
+        code:
+          type: string
+          description: Only for errors a client is expected to handle in code
+          enum:
+          - idempotency_key_reused
+          - payment_limit_reached
+          - payment_outcome_unknown
+        detail:
+          type: string
+        errors:
+          type: array
+          description: "Every wrong field of the body, only for a 400"
+          items:
+            $ref: "#/components/schemas/FieldProblem"
+        instance:
+          type: string
+        status:
+          type: integer
+          format: int32
+        title:
+          type: string
+    SubmittedPaymentResponse:
+      type: object
+      properties:
+        failureReason:
+          type: string
+        id:
+          type: string
+        status:
+          type: string
+          enum:
+          - PENDING
+          - COMPLETED
+          - FAILED
+          - REFUNDED
+      required:
+      - id
+      - status
+    TransferRequest:
+      type: object
+      properties:
+        amount:
+          type: string
+          pattern: "^(?=.*[1-9])\\d{1,15}(\\.\\d{1,4})?$"
+        currency:
+          type: string
+          pattern: ^(USD|EUR|RON)$
+        receiverId:
+          type: string
+          pattern: "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+      required:
+      - amount
+      - currency
+      - receiverId
+  securitySchemes:
+    accessToken:
+      description: "Access token from authorization-service, sent as `Authorization:\
+        \ DPoP <token>`. `Bearer` is refused."
+      scheme: DPoP
+      type: http
+    dpopProof:
+      description: "A new RFC 9449 proof for every request, signed with ES256 or PS256\
+        \ by the key the token is bound to."
+      in: header
+      name: DPoP
+      type: apiKey

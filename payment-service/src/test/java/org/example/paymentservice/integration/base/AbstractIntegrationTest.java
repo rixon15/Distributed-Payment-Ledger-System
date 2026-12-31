@@ -1,8 +1,8 @@
 package org.example.paymentservice.integration.base;
 
 import org.example.paymentservice.model.PaymentType;
+import org.example.paymentservice.support.ExternalServices;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -32,8 +32,6 @@ public abstract class AbstractIntegrationTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
-    @Autowired
-    private StringRedisTemplate redisTemplate;
 
     static final PostgreSQLContainer<?> POSTGRESQL_CONTAINER = new PostgreSQLContainer<>("postgres:16-alpine")
             .withDatabaseName("payment_db")
@@ -55,6 +53,8 @@ public abstract class AbstractIntegrationTest {
 
     @DynamicPropertySource
     static void registerProperties(DynamicPropertyRegistry registry) {
+        ExternalServices.register(registry);
+
         registry.add("spring.datasource.url", POSTGRESQL_CONTAINER::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRESQL_CONTAINER::getUsername);
         registry.add("spring.datasource.password", POSTGRESQL_CONTAINER::getPassword);
@@ -68,6 +68,7 @@ public abstract class AbstractIntegrationTest {
         registry.add("spring.jpa.hibernate.ddl-auto", () -> "validate");
 
         registry.add("spring.profiles.active", () -> "test");
+        registry.add("spring.grpc.server.port", () -> "0");
     }
 
     protected void assertOutboxCountBySenderAndType(UUID senderId, PaymentType type, int expected) {
@@ -81,13 +82,6 @@ public abstract class AbstractIntegrationTest {
 
         assertThat(count).isEqualTo(expected);
 
-    }
-
-    protected void deleteByPrefix(String prefix) {
-        var keys = redisTemplate.keys(prefix + "*");
-        if (keys != null && !keys.isEmpty()) {
-            redisTemplate.delete(keys);
-        }
     }
 
     private void sleep(long ms) {

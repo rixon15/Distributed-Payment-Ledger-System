@@ -3,6 +3,7 @@ package com.openfashion.ledgerservice.listener;
 import com.openfashion.ledgerservice.core.exceptions.AccountInactiveException;
 import com.openfashion.ledgerservice.core.exceptions.AccountNotFoundException;
 import com.openfashion.ledgerservice.core.exceptions.DbTimeoutException;
+import com.openfashion.ledgerservice.core.exceptions.MissingReserveException;
 import com.openfashion.ledgerservice.core.exceptions.MissingSystemAccountException;
 import com.openfashion.ledgerservice.dto.TransactionRequest;
 import com.openfashion.ledgerservice.dto.consumer.BatchToken;
@@ -134,9 +135,10 @@ public class TransactionEventListener {
 
                 try {
                     validRequests.add(strategy.mapToRequest(event));
-                } catch (AccountNotFoundException | MissingSystemAccountException | AccountInactiveException e) {
+                } catch (AccountNotFoundException | MissingSystemAccountException | AccountInactiveException |
+                         MissingReserveException e) {
                     // BUSINESS REJECTION: The system is working. The business reality is just "No."
-                    log.warn("Account resolution failed for referenceId={}: {}", event.referenceId(), e.getMessage());
+                    log.warn("Business rejection for referenceId={}: {}", event.referenceId(), e.getMessage());
                     validationFailures.add(strategy.createRejectedRequest(event));
                     dlqPublisher.publishBusinessViolationMessageToDlq(recordContext);
                 } catch (IllegalArgumentException | ClassCastException e) {

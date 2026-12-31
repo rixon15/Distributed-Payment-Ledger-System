@@ -4,8 +4,8 @@ Sections 1-3 run once `feature/gateway-read-path` is finished, the rest as its f
 the docker-compose infrastructure up, and repeat it all before `feature/gateway-microservice` goes to `main`.
 Automated tests cover most of these rules in isolation; this list checks that the real services agree with each other.
 
-Items marked **auto** are run by `tools/devclient.py check` (**auto\*** needs `--outages`, which stops and
-restarts the two Redis containers). The rest are done by hand.
+Items marked **auto** are run by `tools/devclient.py check` (**auto\*** needs `--outages`, which pauses
+Debezium and restarts the two Redis containers). The rest are done by hand.
 
 ## Setup
 
@@ -19,7 +19,7 @@ restarts the two Redis containers). The rest are done by hand.
 | `dev-carol` | EUR (frozen), USD (closed) |
 | `dev-dave` | none |
 
-`tools/devclient.py request GET '/balance?currency=USD' --user dev-bob` logs in and sends a single request.
+`tools/devclient.py request GET '/v1/balance?currency=USD' --user dev-bob` logs in and sends a single request.
 
 ## 1. Read path (PR A)
 
@@ -43,23 +43,32 @@ restarts the two Redis containers). The rest are done by hand.
 ## 3. Outages (stop one thing, check, start it, check recovery without restarts)
 
 - [ ] **auto\*** gateway Redis down → 503 in under two seconds
-- [ ] **auto\*** ledger Redis down → `/balance` gives 503, not 504, and never an old balance
+- [ ] **auto\*** ledger Redis down → `/v1/balance` gives 503, not 504, and never an old balance
 - [ ] authorization-service down → a cached token works until it expires, a new one gets 503
 - [ ] ledger-service down → 503
+- [ ] ...and after 20 balance requests the answers carry `Retry-After: 10`, the gateway logs `CLOSED to OPEN` once, and
+      payments are still accepted. Start the ledger → balances work again within about 10 seconds
 - [ ] Postgres down → 503, or 504 if the ledger is still waiting for a connection
 - [ ] Wrong `gateway-redis` password in the healthcheck → container turns unhealthy
 
 ## 4. Money movement (PR B)
 
-- [ ] Deposit, then transfer A → B: both balances change by the exact amount
-- [ ] Balance is right immediately after a transfer and unchanged once it is flushed to Postgres
-- [ ] Transfer more than the balance → rejected, balances untouched
-- [ ] Withdrawal that succeeds, and one the bank fails: money reserved, then settled or given back
-- [ ] Same `Idempotency-Key` twice → one transfer; same key with another body → 422; while in flight → 409
-- [ ] B reuses A's idempotency key → treated as a separate request
-- [ ] Two transfers at once that together exceed the balance → only one succeeds
+- [ ] **auto** Deposit, withdrawal, then transfer A → B: balances change by the exact amount, as soon as the payment
+      is reported as completed
+- [ ] **auto** Balances unchanged once the ledger has flushed them to Postgres
+- [ ] **auto** Transfer more than the balance → `FAILED` with `INSUFFICIENT_FUNDS`, balance untouched
+- [ ] **auto** Withdrawal the bank refuses (the mock bank refuses exactly 13.13): money reserved, then given back
+- [ ] **auto** Same `Idempotency-Key` twice → same payment, paid once; same key with another body → 422
+- [ ] **auto** B reuses A's idempotency key → a separate payment
+- [ ] **auto** Looking up someone else's payment → 404
+- [ ] ...and payment-service logged a `SECURITY:` line for it
+- [ ] **auto\*** Ledger out of reach → transfer answers 202 after about two seconds, and completes once it is back
+- [ ] payment-service down → 503 with `payment_outcome_unknown`; repeating with the same key afterwards pays once
+- [ ] **auto** Revoke the token → the next payment is refused at once, not after 60s
+- [ ] **auto** Two transfers at once that together exceed the balance → only one succeeds
 - [ ] Kill the ledger mid-transfer, restart → applied exactly once
-- [ ] Velocity limit reached → refused
+- [ ] **auto** Body over 1 KB → 413
+- [ ] **auto** More money than the limit allows → 429 (the `dev` profile's limits are far higher than the defaults)
 
 ## 5. Tamper resistance (PR C)
 
@@ -71,7 +80,8 @@ restarts the two Redis containers). The rest are done by hand.
 
 - [ ] For every account: Redis `snapshot + pending delta` equals the Postgres balance. A known gap: a transaction that
       ends up in the ledger's stream DLQ leaves its delta in Redis
-- [ ] Postings balance: total debits equal total credits per currency
+- [ ] **auto** Postings balance: debits equal credits in every transaction
+- [ ] **auto** The sum of all balances is the same as before the run
 - [ ] No tokens or proofs in any service's log
 - [ ] One request can be followed across services in the traces (tracing PR)
 - [ ] Load test against the ~3k TPS target, then tune the placeholder gRPC deadlines

@@ -167,6 +167,11 @@ class PostgresChaosTest {
         registry.add("spring.kafka.bootstrap-servers", KAFKA_CONTAINER::getBootstrapServers);
         registry.add("spring.kafka.consumer.group-id",
                 () -> "chaos-test-" + UUID.randomUUID());
+        // Nothing listens there: this test needs no Redis, and must not find the one of a local docker compose
+        registry.add("spring.data.redis.port", () -> "1");
+        // The test profile's 500ms is for tests of a slow bank. Here it could cut off the first call of a busy JVM, and
+        // the payment would then rightly stay PENDING until the recovery job.
+        registry.add("app.rest-client.read-timeout-ms", () -> "3000");
         registry.add("app.bank.url", () ->
                 "http://localhost:" + wireMockServer.getPort() + "/mock-bank");
         registry.add("app.risk-engine.url", () ->
@@ -198,6 +203,7 @@ class PostgresChaosTest {
                 .receiverId(senderId)
                 .type(PaymentType.WITHDRAWAL)
                 .idempotencyKey("idem-" + UUID.randomUUID())
+                .requestFingerprint("not-relevant-here")
                 .amount(new BigDecimal("100.0000"))
                 .currency(CurrencyType.USD)
                 .status(PaymentStatus.PENDING)
@@ -210,6 +216,7 @@ class PostgresChaosTest {
 
         String message = objectMapper.writeValueAsString(Map.of(
                 "type", "WITHDRAWAL_RESERVE",
+                "status", "POSTED",
                 "referenceId", paymentId.toString()
         ));
 
@@ -249,6 +256,7 @@ class PostgresChaosTest {
                     .receiverId(UUID.randomUUID())
                     .type(PaymentType.TRANSFER)
                     .idempotencyKey(idempotencyKey)
+                    .requestFingerprint("not-relevant-here")
                     .amount(new BigDecimal("100.0000"))
                     .currency(CurrencyType.USD)
                     .status(PaymentStatus.PENDING)

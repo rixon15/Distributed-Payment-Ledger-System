@@ -4,7 +4,9 @@ import com.openfashion.ledgerservice.dto.TransactionRequest;
 import com.openfashion.ledgerservice.dto.event.TransactionInitiatedEvent;
 import com.openfashion.ledgerservice.dto.event.TransactionPayload;
 import com.openfashion.ledgerservice.model.*;
+import com.openfashion.ledgerservice.core.exceptions.MissingReserveException;
 import com.openfashion.ledgerservice.repository.AccountRepository;
+import com.openfashion.ledgerservice.repository.TransactionRepository;
 import com.openfashion.ledgerservice.service.strategy.WithdrawalStrategy;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -26,12 +28,14 @@ import static org.mockito.Mockito.when;
 class WithdrawalStrategyUnitTest {
 
     private AccountRepository accountRepository;
+    private TransactionRepository transactionRepository;
     private WithdrawalStrategy strategy;
 
     @BeforeEach
     void setUp() {
         accountRepository = mock(AccountRepository.class);
-        strategy = new WithdrawalStrategy(accountRepository);
+        transactionRepository = mock(TransactionRepository.class);
+        strategy = new WithdrawalStrategy(accountRepository, transactionRepository);
     }
 
     @Test
@@ -123,6 +127,8 @@ class WithdrawalStrategyUnitTest {
                 .thenReturn(Optional.of(userAccount));
 
         TransactionInitiatedEvent event = event(userId, userId, "20.0000", TransactionStatus.FAILED);
+        when(transactionRepository.findByReferenceIdAndType(event.referenceId(), TransactionType.WITHDRAWAL_RESERVE))
+                .thenReturn(Optional.of(Transaction.builder().status(TransactionStatus.POSTED).build()));
 
         TransactionRequest request = strategy.mapToRequest(event);
 
@@ -130,6 +136,16 @@ class WithdrawalStrategyUnitTest {
         assertThat(request.getType()).isEqualTo(TransactionType.WITHDRAWAL_RELEASE);
         assertThat(request.getDebitAccountId()).isEqualTo(pendingWithdrawal.getId());
         assertThat(request.getCreditAccountId()).isEqualTo(userAccount.getId());
+    }
+
+    @Test
+    void mapToRequest_shouldRefuseReleaseWhenTheReserveWasRejected() {
+        UUID userId = UUID.randomUUID();
+        TransactionInitiatedEvent event = event(userId, userId, "20.0000", TransactionStatus.FAILED);
+        when(transactionRepository.findByReferenceIdAndType(event.referenceId(), TransactionType.WITHDRAWAL_RESERVE))
+                .thenReturn(Optional.of(Transaction.builder().status(TransactionStatus.REJECTED_NSF).build()));
+
+        assertThatThrownBy(() -> strategy.mapToRequest(event)).isInstanceOf(MissingReserveException.class);
     }
 
     @Test

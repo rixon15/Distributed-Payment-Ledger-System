@@ -265,6 +265,28 @@ class WithdrawalBoundaryIntegrationTest extends AbstractIntegrationTest {
 
 
     @Test
+    void releaseWithoutAReserve_isRejectedValidation_andNoMutation() {
+        BigDecimal originalUserBalance = accountBalance(userId, CurrencyType.USD);
+        BigDecimal originalPendingBalance = systemAccountBalance("PENDING_WITHDRAWAL", CurrencyType.USD);
+
+        TransactionInitiatedEvent event = withdrawalEvent(
+                UUID.randomUUID(),
+                userId,
+                new BigDecimal("40.0000"),
+                CurrencyType.USD,
+                TransactionStatus.FAILED
+        );
+
+        publishTransactionRequest(event);
+        awaitTerminalState(event.referenceId(), WAIT_TIMEOUT);
+
+        assertTransactionStatus(event.referenceId(), TransactionStatus.REJECTED_VALIDATION, TransactionType.WITHDRAWAL_RELEASE);
+        assertNoPostingsForReference(event.referenceId());
+        assertThat(accountBalance(userId, CurrencyType.USD)).isEqualByComparingTo(originalUserBalance);
+        assertThat(systemAccountBalance("PENDING_WITHDRAWAL", CurrencyType.USD)).isEqualByComparingTo(originalPendingBalance);
+    }
+
+    @Test
     void missingPendingWithdrawalAccount_reserve_isRejectedValidation() {
         accountRepository.delete(pendingWithdrawal);
 

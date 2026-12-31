@@ -4,38 +4,31 @@ import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.PaymentType;
+import org.example.paymentservice.service.PaymentService;
+import org.example.paymentservice.support.ExternalServices;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
-import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.List;
 import java.util.UUID;
 
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest
-@AutoConfigureMockMvc
 @ActiveProfiles("test")
 @SuppressWarnings("resource")
 class ExternalApiChaosTest {
@@ -45,13 +38,10 @@ class ExternalApiChaosTest {
     */
 
     private static final Duration WAIT_TIMEOUT = Duration.ofSeconds(10);
-    private static final String REQUEST_LOCK_PREFIX = "request_lock:";
-
-
 
     @RegisterExtension
     static WireMockExtension wireMock = WireMockExtension.newInstance()
-            .options(wireMockConfig().port(8081))
+            .options(wireMockConfig().port(ExternalServices.PORT))
             .build();
 
     private static final int REDIS_PORT = 6379;
@@ -77,6 +67,8 @@ class ExternalApiChaosTest {
 
     @DynamicPropertySource
     static void registerProperties(DynamicPropertyRegistry registry) {
+        ExternalServices.register(registry);
+
         registry.add("spring.datasource.url", () ->
                 POSTGRESQL_CONTAINER.getJdbcUrl() + "&sslmode=disable");
         registry.add("spring.datasource.username", POSTGRESQL_CONTAINER::getUsername);
@@ -89,28 +81,20 @@ class ExternalApiChaosTest {
     }
 
     @Autowired
-    private MockMvc mockMvc;
-
-    @Autowired
-    private ObjectMapper objectMapper;
+    private PaymentService paymentService;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
-
-    @Autowired
-    private StringRedisTemplate redisTemplate;
 
     @BeforeEach
     void resetStateAndStubDependencies() {
         jdbcTemplate.execute("DELETE FROM outbox_events");
         jdbcTemplate.execute("DELETE FROM payments");
 
-        deleteByPrefix(REQUEST_LOCK_PREFIX);
-        redisTemplate.delete(List.of("payment:idempotency:set"));
     }
 
     @Test
-    void riskEngineTimeout_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void riskEngineTimeout_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-risk-engine/evaluate")
                 .willReturn(WireMock.aResponse()
                         .withFixedDelay(6000)
@@ -119,20 +103,15 @@ class ExternalApiChaosTest {
         String key = "risk-timeout-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(transferRequest(key))))
-                .andExpect(status().isAccepted());
+        paymentService.processPayment(senderId, transferRequest(key));
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
-        assertNoLockForKey(key);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
 
     }
 
     @Test
-    void riskEngineGarbageResponse_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void riskEngineGarbageResponse_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-risk-engine/evaluate")
                 .willReturn(WireMock.aResponse()
                         .withHeader("Content-Type", "text/plain")
@@ -142,19 +121,14 @@ class ExternalApiChaosTest {
         String key = "risk-garbage-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(transferRequest(key))))
-                .andExpect(status().isAccepted());
+        paymentService.processPayment(senderId, transferRequest(key));
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
-        assertNoLockForKey(key);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
     }
 
     @Test
-    void bankApiTimeout_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void bankApiTimeout_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-bank/pay")
                 .willReturn(WireMock.aResponse()
                         .withFixedDelay(4000)
@@ -163,19 +137,14 @@ class ExternalApiChaosTest {
         String key = "bank-timeout-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(transferRequest(key))))
-                .andExpect(status().isAccepted());
+        paymentService.processPayment(senderId, transferRequest(key));
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
-        assertNoLockForKey(key);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
     }
 
     @Test
-    void bankApiGarbageResponse_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void bankApiGarbageResponse_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-bank/pay")
                 .willReturn(WireMock.aResponse()
                         .withHeader("Content-Type", "text/plain")
@@ -185,22 +154,10 @@ class ExternalApiChaosTest {
         String key = "bank-garbage-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        mockMvc.perform(post("/payments/execute")
-                .header("X-User-ID", senderId)
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(objectMapper.writeValueAsString(transferRequest(key))))
-                .andExpect(status().isAccepted());
+        paymentService.processPayment(senderId, transferRequest(key));
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
-        assertNoLockForKey(key);
-    }
-
-    private void deleteByPrefix(String prefix) {
-        var keys = redisTemplate.keys(prefix + "*");
-        if (keys != null && !keys.isEmpty()) {
-            redisTemplate.delete(keys);
-        }
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
     }
 
     private void awaitPaymentStatusByIdempotencyKey(String key, String expectedStatus, Duration timeout) {
@@ -238,27 +195,20 @@ class ExternalApiChaosTest {
         }
     }
 
-    private void assertOutboxPayloadStatusBySenderAndType(UUID senderId, PaymentType type, String expectedStatus, int expectedCount) {
+    private void assertOutboxCountBySenderAndType(UUID senderId, PaymentType type, int expectedCount) {
         Integer count = jdbcTemplate.queryForObject(
                 """
                         SELECT COUNT(*)
                         FROM outbox_events
                         WHERE aggregate_id = ?
                           AND event_type = ?
-                          AND payload->'payload'->>'status' = ?
                         """,
                 Integer.class,
                 senderId.toString(),
-                type.name(),
-                expectedStatus
+                type.name()
         );
 
         assertThat(count).isEqualTo(expectedCount);
-    }
-
-    private void assertNoLockForKey(String idempotencyKey) {
-        var keys = redisTemplate.keys(REQUEST_LOCK_PREFIX + "*" + idempotencyKey + "*");
-        assertThat(keys == null || keys.isEmpty()).isTrue();
     }
 
     private PaymentRequest transferRequest(String key) {

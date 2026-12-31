@@ -1,10 +1,12 @@
 package org.example.paymentservice.unit.services;
 
-import org.example.paymentservice.core.exception.DuplicatedRequestException;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
 import org.example.paymentservice.core.exception.InvalidTransferException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
+import org.example.paymentservice.core.exception.VelocityLimitExceededException;
 import org.example.paymentservice.dto.PaymentRequest;
-import org.example.paymentservice.dto.event.TransactionStatus;
 import org.example.paymentservice.model.CurrencyType;
 import org.example.paymentservice.model.OutboxEvent;
 import org.example.paymentservice.model.Payment;
@@ -12,16 +14,19 @@ import org.example.paymentservice.model.PaymentStatus;
 import org.example.paymentservice.model.PaymentType;
 import org.example.paymentservice.repository.OutboxRepository;
 import org.example.paymentservice.repository.PaymentRepository;
-import org.example.paymentservice.service.OutboxService;
-import org.example.paymentservice.service.RequestLockService;
+import org.example.paymentservice.service.RequestFingerprint;
 import org.example.paymentservice.service.implementation.PaymentServiceImp;
 import org.example.paymentservice.service.strategy.PaymentStrategy;
+import org.example.paymentservice.service.velocity.VelocityLimit;
+import org.example.paymentservice.service.velocity.VelocityLimiter;
 import org.example.paymentservice.simulator.riskengine.dto.RiskRequest;
 import org.example.paymentservice.simulator.riskengine.dto.RiskResponse;
 import org.example.paymentservice.simulator.riskengine.dto.RiskStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -71,11 +76,7 @@ class PaymentServiceUnitTest {
     @Mock
     private ObjectMapper objectMapper;
 
-    @Mock
-    private RequestLockService requestLockService;
 
-    @Mock
-    private OutboxService outboxService;
 
     @Mock
     private RestClient.RequestBodyUriSpec requestBodyUriSpec;
@@ -85,6 +86,11 @@ class PaymentServiceUnitTest {
 
     @Mock
     private RestClient.ResponseSpec responseSpec;
+
+    @Mock
+    private VelocityLimiter velocityLimiter;
+
+    private final MeterRegistry meterRegistry = new SimpleMeterRegistry();
 
     private PaymentServiceImp paymentService;
 
@@ -97,8 +103,8 @@ class PaymentServiceUnitTest {
                 tx,
                 outboxRepository,
                 objectMapper,
-                requestLockService,
-                outboxService
+                velocityLimiter,
+                meterRegistry
         );
 
         ReflectionTestUtils.setField(paymentService, "riskEngineUrl", "http://risk-engine");
@@ -113,8 +119,8 @@ class PaymentServiceUnitTest {
                 tx,
                 outboxRepository,
                 objectMapper,
-                requestLockService,
-                outboxService
+                velocityLimiter,
+                meterRegistry
         );
 
         ReflectionTestUtils.setField(service, "riskEngineUrl", "http://risk-engine");
@@ -171,28 +177,91 @@ class PaymentServiceUnitTest {
 
         verifyNoInteractions(paymentRepository);
         verifyNoInteractions(restClient);
-        verifyNoInteractions(requestLockService);
     }
 
     @Test
-    void processPayment_shouldThrowWhenIdempotencyKeyAlreadyExists() {
+    void processPayment_shouldReturnTheExistingPaymentForARepeatedRequest() {
         stubStrategySupportMatrix();
         paymentService.initStrategies();
 
         UUID senderId = UUID.randomUUID();
-        UUID receiverId = UUID.randomUUID();
-        PaymentRequest request = transferRequest("dup-key", receiverId);
+        PaymentRequest request = transferRequest("dup-key", UUID.randomUUID());
+        Payment existing = existingPayment(senderId, request);
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "dup-key")).thenReturn(Optional.of(existing));
 
-        when(paymentRepository.findByIdempotencyKey("dup-key"))
-                .thenReturn(Optional.of(Payment.builder().id(UUID.randomUUID()).build()));
+        assertThat(paymentService.processPayment(senderId, request)).isSameAs(existing);
 
-        assertThatThrownBy(() -> paymentService.processPayment(senderId, request))
-                .isInstanceOf(DuplicatedRequestException.class);
-
-        verify(paymentRepository).findByIdempotencyKey("dup-key");
         verify(paymentRepository, never()).saveAndFlush(any());
         verifyNoInteractions(restClient);
-        verifyNoInteractions(requestLockService);
+    }
+
+    @Test
+    void processPayment_shouldRefuseAKeyUsedForADifferentRequest() {
+        stubStrategySupportMatrix();
+        paymentService.initStrategies();
+
+        UUID senderId = UUID.randomUUID();
+        Payment existing = existingPayment(senderId, transferRequest("dup-key", UUID.randomUUID()));
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "dup-key")).thenReturn(Optional.of(existing));
+
+        PaymentRequest different = transferRequest("dup-key", UUID.randomUUID());
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, different))
+                .isInstanceOf(IdempotencyKeyReusedException.class);
+
+        verifyNoInteractions(restClient);
+    }
+
+    @Test
+    void processPayment_shouldReturnTheWinnersPaymentAfterWaitingForTheLock_withoutCheckingLimits() {
+        stubTransactions();
+        stubStrategySupportMatrix();
+        paymentService.initStrategies();
+
+        UUID senderId = UUID.randomUUID();
+        PaymentRequest request = transferRequest("raced-key", UUID.randomUUID());
+        Payment winner = existingPayment(senderId, request);
+        when(velocityLimiter.appliesTo(PaymentType.TRANSFER)).thenReturn(true);
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "raced-key"))
+                .thenReturn(Optional.empty(), Optional.of(winner));
+
+        assertThat(paymentService.processPayment(senderId, request)).isSameAs(winner);
+
+        verify(velocityLimiter).lock(senderId);
+        verify(velocityLimiter, never()).check(any(), any());
+        verify(paymentRepository, never()).saveAndFlush(any());
+        verifyNoInteractions(restClient);
+    }
+
+    @Test
+    void processPayment_shouldSaveNothingAndCountTheRefusalWhenALimitIsReached() {
+        stubTransactions();
+        stubStrategySupportMatrix();
+        paymentService.initStrategies();
+
+        UUID senderId = UUID.randomUUID();
+        PaymentRequest request = transferRequest("one-too-many", UUID.randomUUID());
+        when(velocityLimiter.appliesTo(PaymentType.TRANSFER)).thenReturn(true);
+        doThrow(new VelocityLimitExceededException(VelocityLimit.PAYMENT_COUNT))
+                .when(velocityLimiter).check(senderId, request);
+
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, request))
+                .isInstanceOf(VelocityLimitExceededException.class);
+
+        verify(paymentRepository, never()).saveAndFlush(any());
+        verifyNoInteractions(restClient);
+        assertThat(meterRegistry.counter("payments.velocity.refused", "limit", "PAYMENT_COUNT").count()).isEqualTo(1);
+    }
+
+    @Test
+    void getPayment_shouldHidePaymentsOfOtherUsers() {
+        UUID ownerId = UUID.randomUUID();
+        UUID paymentId = UUID.randomUUID();
+        Payment payment = Payment.builder().id(paymentId).userId(ownerId).receiverId(UUID.randomUUID()).build();
+        when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
+
+        assertThat(paymentService.getPayment(ownerId, paymentId)).isSameAs(payment);
+        assertThatThrownBy(() -> paymentService.getPayment(payment.getReceiverId(), paymentId))
+                .isInstanceOf(PaymentNotFoundException.class);
     }
 
     @Test
@@ -206,19 +275,14 @@ class PaymentServiceUnitTest {
         UUID receiverId = UUID.randomUUID();
         PaymentRequest request = transferRequest("ok-key", receiverId);
 
-        when(paymentRepository.findByIdempotencyKey("ok-key")).thenReturn(Optional.empty());
-        when(paymentRepository.saveAndFlush(any(Payment.class))).thenAnswer(invocation -> {
-            Payment payment = invocation.getArgument(0);
-            payment.setId(UUID.randomUUID());
-            return payment;
-        });
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "ok-key")).thenReturn(Optional.empty());
+        stubInsert();
 
         paymentService.processPayment(senderId, request);
 
         ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
         verify(paymentRepository).saveAndFlush(paymentCaptor.capture());
         verify(transferStrategy).execute(any(Payment.class), eq(request));
-        verify(requestLockService, never()).release(anyString());
 
         Payment saved = paymentCaptor.getValue();
         assertThat(saved.getUserId()).isEqualTo(senderId);
@@ -247,19 +311,14 @@ class PaymentServiceUnitTest {
                 "USD"
         );
 
-        when(paymentRepository.findByIdempotencyKey("deposit-key")).thenReturn(Optional.empty());
-        when(paymentRepository.saveAndFlush(any(Payment.class))).thenAnswer(invocation -> {
-            Payment payment = invocation.getArgument(0);
-            payment.setId(UUID.randomUUID());
-            return payment;
-        });
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "deposit-key")).thenReturn(Optional.empty());
+        stubInsert();
 
         paymentService.processPayment(senderId, request);
 
         ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
         verify(paymentRepository).saveAndFlush(paymentCaptor.capture());
         verify(depositStrategy).execute(any(Payment.class), eq(request));
-        verify(requestLockService, never()).release(anyString());
 
         assertThat(paymentCaptor.getValue().getReceiverId()).isEqualTo(senderId);
     }
@@ -280,25 +339,20 @@ class PaymentServiceUnitTest {
                 "USD"
         );
 
-        when(paymentRepository.findByIdempotencyKey("withdrawal-key")).thenReturn(Optional.empty());
-        when(paymentRepository.saveAndFlush(any(Payment.class))).thenAnswer(invocation -> {
-            Payment payment = invocation.getArgument(0);
-            payment.setId(UUID.randomUUID());
-            return payment;
-        });
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "withdrawal-key")).thenReturn(Optional.empty());
+        stubInsert();
 
         paymentService.processPayment(senderId, request);
 
         ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
         verify(paymentRepository).saveAndFlush(paymentCaptor.capture());
         verify(withdrawalStrategy).execute(any(Payment.class), eq(request));
-        verify(requestLockService, never()).release(anyString());
 
         assertThat(paymentCaptor.getValue().getReceiverId()).isEqualTo(senderId);
     }
 
     @Test
-    void processPayment_shouldTranslateUniqueConstraintViolationToDuplicatedRequestException() {
+    void processPayment_shouldReturnTheWinnersPaymentWhenAnIdenticalRequestIsFaster() {
         stubTransactions();
         stubStrategySupportMatrix();
         paymentService.initStrategies();
@@ -306,21 +360,20 @@ class PaymentServiceUnitTest {
         UUID senderId = UUID.randomUUID();
         PaymentRequest request = transferRequest("dup-db-key", UUID.randomUUID());
 
-        when(paymentRepository.findByIdempotencyKey("dup-db-key")).thenReturn(Optional.empty());
+        Payment winner = existingPayment(senderId, request);
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "dup-db-key")).thenReturn(Optional.empty(), Optional.of(winner));
 
         DataIntegrityViolationException exception = new DataIntegrityViolationException(
                 "duplicate",
-                new RuntimeException("ERROR: duplicate key value violates unique constraint uc_payments_idempotency_key SQLState: 23505")
+                new RuntimeException("ERROR: duplicate key value violates unique constraint \"uc_payments_user_id_idempotency_key\"")
         );
 
         when(paymentRepository.saveAndFlush(any(Payment.class))).thenThrow(exception);
 
-        assertThatThrownBy(() -> paymentService.processPayment(senderId, request))
-                .isInstanceOf(DuplicatedRequestException.class);
+        assertThat(paymentService.processPayment(senderId, request)).isSameAs(winner);
 
         verify(paymentRepository).saveAndFlush(any(Payment.class));
         verifyNoInteractions(restClient);
-        verify(requestLockService, never()).release(anyString());
     }
 
     @Test
@@ -332,7 +385,7 @@ class PaymentServiceUnitTest {
         UUID senderId = UUID.randomUUID();
         PaymentRequest request = transferRequest("integrity-key", UUID.randomUUID());
 
-        when(paymentRepository.findByIdempotencyKey("integrity-key")).thenReturn(Optional.empty());
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "integrity-key")).thenReturn(Optional.empty());
 
         DataIntegrityViolationException exception = new DataIntegrityViolationException(
                 "other integrity error",
@@ -345,11 +398,10 @@ class PaymentServiceUnitTest {
                 .isSameAs(exception);
 
         verifyNoInteractions(restClient);
-        verify(requestLockService, never()).release(anyString());
     }
 
     @Test
-    void processPayment_shouldHandleRejectedRiskByFailingPaymentSavingOutboxAndReleasingLock() {
+    void processPayment_shouldHandleRejectedRiskByFailingPaymentWithoutTellingTheLedger() {
         stubTransactions();
         stubTransactionWithoutResult();
         stubStrategySupportMatrix();
@@ -360,22 +412,15 @@ class PaymentServiceUnitTest {
         UUID receiverId = UUID.randomUUID();
         PaymentRequest request = transferRequest("risk-rejected-key", receiverId);
 
-        when(paymentRepository.findByIdempotencyKey("risk-rejected-key")).thenReturn(Optional.empty());
-        when(paymentRepository.saveAndFlush(any(Payment.class))).thenAnswer(invocation -> {
-            Payment payment = invocation.getArgument(0);
-            payment.setId(UUID.randomUUID());
-            return payment;
-        });
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "risk-rejected-key")).thenReturn(Optional.empty());
+        stubInsert();
         when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         paymentService.processPayment(senderId, request);
 
-        verify(outboxService).saveOutboxEvent(
-                any(Payment.class),
-                eq(TransactionStatus.FAILED),
-                contains("Risk rejected: fraud")
-        );
-        verify(requestLockService).release("risk-rejected-key");
+        verify(paymentRepository).save(argThat(payment ->
+                payment.getStatus() == PaymentStatus.FAILED && "Risk rejected: fraud".equals(payment.getErrorMessage())));
+        verifyNoInteractions(outboxRepository);
         verify(transferStrategy, never()).execute(any(), any());
     }
 
@@ -391,27 +436,21 @@ class PaymentServiceUnitTest {
         UUID receiverId = UUID.randomUUID();
         PaymentRequest request = transferRequest("risk-error-key", receiverId);
 
-        when(paymentRepository.findByIdempotencyKey("risk-error-key")).thenReturn(Optional.empty());
-        when(paymentRepository.saveAndFlush(any(Payment.class))).thenAnswer(invocation -> {
-            Payment payment = invocation.getArgument(0);
-            payment.setId(UUID.randomUUID());
-            return payment;
-        });
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "risk-error-key")).thenReturn(Optional.empty());
+        stubInsert();
         when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         paymentService.processPayment(senderId, request);
 
-        verify(outboxService).saveOutboxEvent(
-                any(Payment.class),
-                eq(TransactionStatus.FAILED),
-                contains("Risk rejected: Risk Service Unavailable")
-        );
-        verify(requestLockService).release("risk-error-key");
+        verify(paymentRepository).save(argThat(payment ->
+                payment.getStatus() == PaymentStatus.FAILED && "Risk rejected: Risk Service Unavailable".equals(payment.getErrorMessage())));
+        verifyNoInteractions(outboxRepository);
         verify(transferStrategy, never()).execute(any(), any());
     }
 
     @Test
     void processPayment_shouldHandleManualReview() {
+        stubTransactionWithoutResult();
         stubTransactions();
         stubStrategySupportMatrix();
         stubRiskResponse(new RiskResponse(RiskStatus.MANUAL_REVIEW, "needs review"));
@@ -421,12 +460,8 @@ class PaymentServiceUnitTest {
         UUID receiverId = UUID.randomUUID();
         PaymentRequest request = transferRequest("manual-review-key", receiverId);
 
-        when(paymentRepository.findByIdempotencyKey("manual-review-key")).thenReturn(Optional.empty());
-        when(paymentRepository.saveAndFlush(any(Payment.class))).thenAnswer(invocation -> {
-            Payment payment = invocation.getArgument(0);
-            payment.setId(UUID.randomUUID());
-            return payment;
-        });
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "manual-review-key")).thenReturn(Optional.empty());
+        stubInsert();
         when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
         when(objectMapper.writeValueAsString(any(Payment.class))).thenReturn("{\"status\":\"MANUAL_REVIEW\"}");
 
@@ -439,11 +474,10 @@ class PaymentServiceUnitTest {
         ));
         verify(outboxRepository).save(any(OutboxEvent.class));
         verify(transferStrategy, never()).execute(any(), any());
-        verify(requestLockService, never()).release(anyString());
     }
 
     @Test
-    void processPayment_shouldReleaseKeyOnFail() {
+    void processPayment_shouldLetAStrategyFailureThrough() {
         stubTransactions();
         stubStrategySupportMatrix();
         stubRiskResponse(new RiskResponse(RiskStatus.APPROVED, "ok"));
@@ -453,12 +487,8 @@ class PaymentServiceUnitTest {
         UUID receiverId = UUID.randomUUID();
         PaymentRequest request = transferRequest("strategy-fail-key", receiverId);
 
-        when(paymentRepository.findByIdempotencyKey("strategy-fail-key")).thenReturn(Optional.empty());
-        when(paymentRepository.saveAndFlush(any(Payment.class))).thenAnswer(invocation -> {
-            Payment payment = invocation.getArgument(0);
-            payment.setId(UUID.randomUUID());
-            return payment;
-        });
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "strategy-fail-key")).thenReturn(Optional.empty());
+        stubInsert();
 
         doThrow(new RuntimeException("strategy failed"))
                 .when(transferStrategy).execute(any(Payment.class), eq(request));
@@ -467,7 +497,6 @@ class PaymentServiceUnitTest {
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("strategy failed");
 
-        verify(requestLockService, atMostOnce()).release(anyString());
     }
 
     @Test
@@ -495,7 +524,6 @@ class PaymentServiceUnitTest {
         verifyNoInteractions(transferStrategy);
         verifyNoInteractions(depositStrategy);
         verifyNoInteractions(withdrawalStrategy);
-        verify(requestLockService, never()).release(anyString());
     }
 
     @Test
@@ -512,12 +540,29 @@ class PaymentServiceUnitTest {
 
         paymentService.resumeProcessing(paymentId);
 
-        verify(outboxService).saveOutboxEvent(
-                any(Payment.class),
-                eq(TransactionStatus.FAILED),
-                contains("Risk rejected: retry rejected")
-        );
-        verify(requestLockService).release("resume-risk-reject");
+        verify(paymentRepository).save(argThat(saved ->
+                saved.getStatus() == PaymentStatus.FAILED && "Risk rejected: retry rejected".equals(saved.getErrorMessage())));
+        verifyNoInteractions(outboxRepository);
+        verify(transferStrategy, never()).execute(any(), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"TRANSFER, MANUAL_REVIEW", "WITHDRAWAL, MANUAL_REVIEW", "WITHDRAWAL, REJECTED"})
+    void resumeProcessing_shouldHoldPaymentForReview(PaymentType type, RiskStatus riskStatus) {
+        stubTransactionWithoutResult();
+        stubRiskResponse(new RiskResponse(riskStatus, "look at this"));
+
+        UUID paymentId = UUID.randomUUID();
+        Payment payment = resumableTransferPayment(paymentId, PaymentStatus.RECOVERING, "resume-review");
+        payment.setType(type);
+
+        when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
+        when(transferStrategy.supports(type)).thenReturn(true);
+        when(objectMapper.writeValueAsString(any(Payment.class))).thenReturn("{}");
+
+        paymentService.resumeProcessing(paymentId);
+
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.MANUAL_REVIEW);
         verify(transferStrategy, never()).execute(any(), any());
     }
 
@@ -536,8 +581,6 @@ class PaymentServiceUnitTest {
         verify(paymentRepository).findById(paymentId);
         verify(transferStrategy).supports(PaymentType.TRANSFER);
         verify(transferStrategy).execute(eq(payment), any(PaymentRequest.class));
-        verify(requestLockService, never()).release(anyString());
-        verify(outboxService, never()).saveOutboxEvent(any(), any(), anyString());
     }
 
     @Test
@@ -552,8 +595,8 @@ class PaymentServiceUnitTest {
                 tx,
                 outboxRepository,
                 objectMapper,
-                requestLockService,
-                outboxService
+                velocityLimiter,
+                meterRegistry
         );
 
         ReflectionTestUtils.setField(service, "riskEngineUrl", "http://risk-engine");
@@ -602,6 +645,24 @@ class PaymentServiceUnitTest {
 
         assertThat(result).isEmpty();
         verify(paymentRepository).saveAll(List.of());
+    }
+
+    /** Inserts get an id, and the payment can be read back afterwards. */
+    private void stubInsert() {
+        when(paymentRepository.saveAndFlush(any(Payment.class))).thenAnswer(invocation -> {
+            Payment payment = invocation.getArgument(0);
+            payment.setId(UUID.randomUUID());
+            lenient().when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+            return payment;
+        });
+    }
+
+    private static Payment existingPayment(UUID senderId, PaymentRequest request) {
+        return Payment.builder()
+                .id(UUID.randomUUID())
+                .userId(senderId)
+                .requestFingerprint(RequestFingerprint.of(request))
+                .build();
     }
 
     private PaymentRequest transferRequest(String idempotencyKey, UUID receiverId) {

@@ -8,9 +8,14 @@ option java_multiple_files = true;
 import "google/protobuf/timestamp.proto";
 import "common.proto";
 
+// The paying user is always the subject of the verified token, never a field of a request.
+// RESOURCE_EXHAUSTED means the user has reached a limit. Nothing was saved, and the description may be shown to them.
 service PaymentService {
-  rpc SubmitTransfer(SubmitTransferRequest) returns (SubmitTransferResponse);
-  rpc GetTransferStatus(GetTransferStatusRequest) returns (GetTransferStatusResponse);
+  rpc SubmitTransfer(SubmitTransferRequest) returns (SubmitPaymentResponse);
+  rpc SubmitDeposit(SubmitDepositRequest) returns (SubmitPaymentResponse);
+  rpc SubmitWithdrawal(SubmitWithdrawalRequest) returns (SubmitPaymentResponse);
+  // NOT_FOUND for a payment of another user too, so that a caller can't find out which ids exist.
+  rpc GetPaymentStatus(GetPaymentStatusRequest) returns (GetPaymentStatusResponse);
 }
 
 enum PaymentStatus {
@@ -23,6 +28,21 @@ enum PaymentStatus {
   MANUAL_REVIEW = 6;
 }
 
+// Why a payment failed, as far as the user may know.
+enum FailureReason {
+  FAILURE_REASON_UNSPECIFIED = 0;
+  INSUFFICIENT_FUNDS = 1;
+  DECLINED_BY_BANK = 2;
+  // Any other refusal. Deliberately vague: naming the risk check would help someone probing it.
+  REFUSED = 3;
+}
+
+// In every request:
+//   idempotency_key  1 to 255 visible ASCII characters, unique per user. Repeating a request with its key returns the
+//                    existing payment; using the key for a different request is FAILED_PRECONDITION.
+//   amount           plain decimal, above zero, at most 4 decimals.
+//   max_wait_ms      how long to wait for a final result before answering "pending"; 0 = don't wait, at most 5000 is
+//                    used. Never outlasts the call's deadline. May differ between repeats.
 message SubmitTransferRequest {
   string receiver_id = 1;
   string idempotency_key = 2;
@@ -30,7 +50,19 @@ message SubmitTransferRequest {
   int32  max_wait_ms = 4;
 }
 
-message SubmitTransferResponse {
+message SubmitDepositRequest {
+  string idempotency_key = 1;
+  org.example.gateway.common.Money amount = 2;
+  int32  max_wait_ms = 3;
+}
+
+message SubmitWithdrawalRequest {
+  string idempotency_key = 1;
+  org.example.gateway.common.Money amount = 2;
+  int32  max_wait_ms = 3;
+}
+
+message SubmitPaymentResponse {
   oneof result {
     TerminalResult terminal = 1;
     PendingResult pending = 2;
@@ -40,22 +72,22 @@ message SubmitTransferResponse {
 message TerminalResult {
   string transaction_id = 1;
   PaymentStatus status = 2;
-  string error_message = 3;
+  FailureReason failure_reason = 3;
 }
 
 message PendingResult {
   string transaction_id = 1;
 }
 
-message GetTransferStatusRequest {
+message GetPaymentStatusRequest {
   string transaction_id = 1;
 }
 
-message GetTransferStatusResponse {
+message GetPaymentStatusResponse {
   string transaction_id = 1;
   PaymentStatus status = 2;
   org.example.gateway.common.Money amount = 3;
   string receiver_id = 4;
-  string error_message = 5;
+  FailureReason failure_reason = 5;
   google.protobuf.Timestamp updated_at = 6;
 }
