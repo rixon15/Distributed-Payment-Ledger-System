@@ -6,9 +6,10 @@ import io.grpc.StatusRuntimeException;
 import lombok.extern.slf4j.Slf4j;
 import org.example.grpcauth.exception.InsufficientScopeException;
 import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
-import org.example.paymentservice.core.exception.InvalidTransferException;
+import org.example.paymentservice.core.exception.InvalidPaymentException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
 import org.example.paymentservice.core.exception.VelocityLimitExceededException;
+import org.example.paymentservice.signature.InvalidSignatureException;
 import org.jspecify.annotations.Nullable;
 import org.springframework.dao.NonTransientDataAccessResourceException;
 import org.springframework.dao.TransientDataAccessException;
@@ -34,7 +35,9 @@ public class PaymentGrpcExceptionHandler implements GrpcExceptionHandler {
             case PaymentNotFoundException _ -> Status.NOT_FOUND.withDescription("Payment not found").asException();
             case IdempotencyKeyReusedException e ->
                     Status.FAILED_PRECONDITION.withDescription(e.getMessage()).asException();
-            case InvalidTransferException e -> Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asException();
+            case InvalidPaymentException e -> Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asException();
+            case InvalidSignatureException e ->
+                    Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asException();
             case VelocityLimitExceededException e ->
                     Status.RESOURCE_EXHAUSTED.withDescription(e.getMessage()).asException();
             // Postgres unreachable or too slow

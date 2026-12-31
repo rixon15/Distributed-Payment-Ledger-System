@@ -55,7 +55,7 @@ The user is always taken from the verified token, never from the request.
 
 ### Payments
 
-Every `POST` needs an `Idempotency-Key` header: a new random value for each payment the user wants to make, and the
+Every `POST` must be [signed](#signed-payments) and needs an `Idempotency-Key` header: a new random value for each payment the user wants to make, and the
 same one whenever that request is repeated.
 
 | Answer | Meaning |
@@ -72,12 +72,39 @@ client doesn't choose the wait, since every waiting request holds resources here
 Request bodies are read strictly: unknown fields, repeated fields and amounts sent as numbers are refused. Many JSON
 libraries read numbers as floating point, which can't hold every amount exactly.
 
+### Signed payments
+
+The client signs each payment with its DPoP key, as HTTP Message Signatures (RFC 9421). payment-service checks it and
+reads the payment from the signed bytes, so a compromised gateway can't change, multiply or hold back a payment.
+
+```
+POST /v1/transfers
+Idempotency-Key: 5f0c...
+Content-Digest: sha-256=:<base64 of the body's hash>:
+Signature-Input: sig1=("@method" "@target-uri" "content-digest" "idempotency-key");created=1798718400;tag="payment-request"
+Signature: sig1=:<base64>:
+```
+
+- Exactly these four parts must be signed. Each closes a hole: without the URL, a deposit could be sent as a
+  withdrawal, since their bodies are identical; without the key, one signature could pay many times.
+- P-256 keys sign with ES256, RSA keys with PS256. `keyid` is optional and must be the key's thumbprint. Any other
+  parameter or a second signature is refused, because ignoring it would ignore something the client meant.
+- A signature is accepted for 60 seconds. To repeat a request later, sign it again with the same `Idempotency-Key`.
+- The gateway doesn't check the signature, only that the headers are there and the digest is right. An attacker in
+  control of the gateway would skip that check, and payment-service's is the one that counts.
+- The signed request is stored with the payment in `payment_signatures`. It proves which key signed. That the key
+  belonged to the user rests on our own records.
+
+The draft FAPI 2.0 profile for HTTP signatures also wants `Authorization` and `DPoP` signed. They aren't, because
+payment-service would need the client's access token to check them. The signature is tied to the token another way:
+payment-service only accepts the key that authorization-service named in the internal token (`cnf.jkt`).
+
 ### Size limits
 
 | Part | Limit | Above it |
 |---|---|---|
 | body | 1 KB (`gateway.max-body-size`), a transfer is about 150 bytes | 413. Refused before authentication if the size is declared, otherwise counted while it is read |
-| all headers together | 8 KB (`server.max-http-request-header-size`), a proof with an RSA key takes 1 to 2 KB | 400 from Tomcat |
+| all headers together | 8 KB (`server.max-http-request-header-size`), a proof and a signature with an RSA key take 2 to 3 KB | 400 from Tomcat |
 
 ### Errors
 
@@ -85,7 +112,7 @@ Errors are RFC 9457 problem details:
 
 | Status | Meaning |
 |---|---|
-| 400 | invalid request; `errors` lists every wrong field |
+| 400 | invalid request; `errors` lists every wrong field. Also a missing or refused signature |
 | 401 | the token or proof was refused; `WWW-Authenticate: DPoP` names which |
 | 404 | unknown path, or nothing found |
 | 413 | the request body is too large |
@@ -134,7 +161,7 @@ What the called service checks is in the [auth-starter's threat model](../auth-s
 | Probes for other users' payments | same 404 as for a missing one | payment-service logs the attempt |
 | Hides a second amount in a request | strict JSON | |
 | Sends huge requests | [size limits](#size-limits) | the number of requests is **not yet limited**, rate limits are planned |
-| Changes a payment inside a compromised gateway | **not yet stopped**, client-signed payments are planned | |
+| Changes, repeats or holds back a payment inside a compromised gateway | [client signatures](#signed-payments), checked by payment-service | it can still refuse payments, lie about results, and read what passes through |
 | Reads the gateway's Redis | client tokens are stored only as hashes | **partly**: cached internal JWTs are readable, and usable for up to 60s (plus 30s clock skew) by someone who can also reach a service's gRPC port |
 | Redis outage | requests get 503 | without it a replay can't be detected |
 | Redis loses recent writes in a crash | nothing | append-only file with the default one-second sync, so about a second of `jti`s may be replayable |

@@ -110,6 +110,28 @@ paths:
           type: string
           maxLength: 255
           minLength: 1
+      - description: "Hash of the exact body: `sha-256=:<base64>:`"
+        in: header
+        name: Content-Digest
+        required: true
+        schema:
+          type: string
+      - description: "RFC 9421. Must cover exactly these four parts: `sig1=(\"@method\"\
+          \ \"@target-uri\" \"content-digest\" \"idempotency-key\");created=<unix\
+          \ seconds>;tag=\"payment-request\"`. Accepted for 60 seconds; a repeated\
+          \ request is signed again."
+        in: header
+        name: Signature-Input
+        required: true
+        schema:
+          type: string
+      - description: "RFC 9421: `sig1=:<base64>:`, made with the DPoP key (ES256 for\
+          \ P-256 keys, PS256 for RSA keys)"
+        in: header
+        name: Signature
+        required: true
+        schema:
+          type: string
       requestBody:
         content:
           application/json:
@@ -308,6 +330,28 @@ paths:
           type: string
           maxLength: 255
           minLength: 1
+      - description: "Hash of the exact body: `sha-256=:<base64>:`"
+        in: header
+        name: Content-Digest
+        required: true
+        schema:
+          type: string
+      - description: "RFC 9421. Must cover exactly these four parts: `sig1=(\"@method\"\
+          \ \"@target-uri\" \"content-digest\" \"idempotency-key\");created=<unix\
+          \ seconds>;tag=\"payment-request\"`. Accepted for 60 seconds; a repeated\
+          \ request is signed again."
+        in: header
+        name: Signature-Input
+        required: true
+        schema:
+          type: string
+      - description: "RFC 9421: `sig1=:<base64>:`, made with the DPoP key (ES256 for\
+          \ P-256 keys, PS256 for RSA keys)"
+        in: header
+        name: Signature
+        required: true
+        schema:
+          type: string
       requestBody:
         content:
           application/json:
@@ -432,6 +476,28 @@ paths:
           type: string
           maxLength: 255
           minLength: 1
+      - description: "Hash of the exact body: `sha-256=:<base64>:`"
+        in: header
+        name: Content-Digest
+        required: true
+        schema:
+          type: string
+      - description: "RFC 9421. Must cover exactly these four parts: `sig1=(\"@method\"\
+          \ \"@target-uri\" \"content-digest\" \"idempotency-key\");created=<unix\
+          \ seconds>;tag=\"payment-request\"`. Accepted for 60 seconds; a repeated\
+          \ request is signed again."
+        in: header
+        name: Signature-Input
+        required: true
+        schema:
+          type: string
+      - description: "RFC 9421: `sig1=:<base64>:`, made with the DPoP key (ES256 for\
+          \ P-256 keys, PS256 for RSA keys)"
+        in: header
+        name: Signature
+        required: true
+        schema:
+          type: string
       requestBody:
         content:
           application/json:

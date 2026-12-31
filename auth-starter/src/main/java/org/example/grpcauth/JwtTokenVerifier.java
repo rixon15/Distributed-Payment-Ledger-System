@@ -16,6 +16,7 @@ import com.nimbusds.jwt.proc.DefaultJWTClaimsVerifier;
 import com.nimbusds.jwt.proc.DefaultJWTProcessor;
 import org.example.grpcauth.exception.InvalidTokenException;
 import org.example.grpcauth.exception.JwksUnavailableException;
+import org.jspecify.annotations.Nullable;
 
 import java.text.ParseException;
 import java.time.Clock;
@@ -42,6 +43,7 @@ import java.util.stream.Collectors;
 public class JwtTokenVerifier {
 
     private static final String SCOPE_CLAIM = "scope";
+    private static final String CONFIRMATION_CLAIM = "cnf";
     private static final Set<String> REQUIRED_CLAIMS = Set.of(
             JWTClaimNames.SUBJECT, JWTClaimNames.EXPIRATION_TIME, JWTClaimNames.ISSUED_AT, JWTClaimNames.JWT_ID);
 
@@ -91,7 +93,21 @@ public class JwtTokenVerifier {
                 scopes(claims.getClaim(SCOPE_CLAIM)),
                 requireText(claims.getJWTID(), JWTClaimNames.JWT_ID),
                 claims.getIssueTime().toInstant(),
-                claims.getExpirationTime().toInstant());
+                claims.getExpirationTime().toInstant(),
+                keyThumbprint(claims.getClaim(CONFIRMATION_CLAIM)));
+    }
+
+    /**
+     * RFC 7800 allows other ways to name the key. Those are refused rather than ignored: treating a bound token as
+     * unbound would drop a restriction its issuer put there.
+     */
+    private static @Nullable String keyThumbprint(@Nullable Object claim) throws InvalidTokenException {
+        if (claim == null) return null;
+        if (claim instanceof Map<?, ?> confirmation
+                && confirmation.get("jkt") instanceof String thumbprint && !thumbprint.isBlank()) {
+            return thumbprint;
+        }
+        throw new InvalidTokenException("JWT cnf claim must contain a jkt thumbprint");
     }
 
     /**

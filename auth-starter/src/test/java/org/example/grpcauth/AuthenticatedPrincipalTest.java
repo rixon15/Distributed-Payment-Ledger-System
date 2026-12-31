@@ -17,7 +17,7 @@ class AuthenticatedPrincipalTest {
 
     private static AuthenticatedPrincipal principalWithScopes(Set<String> scopes) {
         return new AuthenticatedPrincipal("7b0c4f3e-1d2a-4c5b-9e8f-0a1b2c3d4e5f", Set.of("ledger-service"), scopes,
-                "jti-1", ISSUED_AT, EXPIRES_AT);
+                "jti-1", ISSUED_AT, EXPIRES_AT, null);
     }
 
     @Test
@@ -44,7 +44,7 @@ class AuthenticatedPrincipalTest {
         Set<String> audience = new HashSet<>(Set.of("ledger-service"));
         Set<String> scopes = new HashSet<>(Set.of("ledger:read"));
         AuthenticatedPrincipal principal = new AuthenticatedPrincipal("subject", audience, scopes, "jti-1",
-                ISSUED_AT, EXPIRES_AT);
+                ISSUED_AT, EXPIRES_AT, null);
 
         audience.add("payment-service");
         scopes.add("ledger:write");
@@ -60,17 +60,17 @@ class AuthenticatedPrincipalTest {
         Set<String> audience = Set.of("ledger-service");
         Set<String> scopes = Set.of();
 
-        assertThatThrownBy(() -> new AuthenticatedPrincipal(null, audience, scopes, "jti-1", ISSUED_AT, EXPIRES_AT))
+        assertThatThrownBy(() -> new AuthenticatedPrincipal(null, audience, scopes, "jti-1", ISSUED_AT, EXPIRES_AT, null))
                 .isInstanceOf(NullPointerException.class).hasMessage("subject");
-        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", audience, scopes, null, ISSUED_AT, EXPIRES_AT))
+        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", audience, scopes, null, ISSUED_AT, EXPIRES_AT, null))
                 .isInstanceOf(NullPointerException.class).hasMessage("tokenId");
-        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", audience, scopes, "jti-1", null, EXPIRES_AT))
+        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", audience, scopes, "jti-1", null, EXPIRES_AT, null))
                 .isInstanceOf(NullPointerException.class).hasMessage("issuedAt");
-        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", audience, scopes, "jti-1", ISSUED_AT, null))
+        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", audience, scopes, "jti-1", ISSUED_AT, null, null))
                 .isInstanceOf(NullPointerException.class).hasMessage("expiresAt");
-        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", null, scopes, "jti-1", ISSUED_AT, EXPIRES_AT))
+        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", null, scopes, "jti-1", ISSUED_AT, EXPIRES_AT, null))
                 .isInstanceOf(NullPointerException.class).hasMessage("audience");
-        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", audience, null, "jti-1", ISSUED_AT, EXPIRES_AT))
+        assertThatThrownBy(() -> new AuthenticatedPrincipal("subject", audience, null, "jti-1", ISSUED_AT, EXPIRES_AT, null))
                 .isInstanceOf(NullPointerException.class).hasMessage("scopes");
     }
 }

@@ -48,6 +48,31 @@ CREATE TABLE payment_reviews
     created_at     TIMESTAMP WITH TIME ZONE NOT NULL
 );
 
+-- What the user signed for each payment, kept as evidence
+CREATE TABLE payment_signatures
+(
+    id              UUID                     PRIMARY KEY,
+    payment_id      UUID                     NOT NULL UNIQUE REFERENCES payments (id),
+    target_uri      TEXT                     NOT NULL,
+    body            BYTEA                    NOT NULL,
+    signature_input TEXT                     NOT NULL,
+    signature       TEXT                     NOT NULL,
+    public_key      TEXT                     NOT NULL,
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+-- Against mistakes, not against an attacker: whoever owns the table can also drop the trigger
+CREATE FUNCTION refuse_change() RETURNS trigger LANGUAGE plpgsql AS
+$$
+BEGIN
+    RAISE EXCEPTION 'Rows of % must not be changed or deleted', TG_TABLE_NAME;
+END;
+$$;
+
+CREATE TRIGGER payment_signatures_insert_only
+    BEFORE UPDATE OR DELETE ON payment_signatures
+    FOR EACH ROW EXECUTE FUNCTION refuse_change();
+
 CREATE INDEX idx_payment_reviews_payment_id ON payment_reviews (payment_id);
 
 ALTER TABLE payments ADD CONSTRAINT uc_payments_user_id_idempotency_key UNIQUE (user_id, idempotency_key);

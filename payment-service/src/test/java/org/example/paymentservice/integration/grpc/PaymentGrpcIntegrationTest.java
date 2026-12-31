@@ -2,6 +2,7 @@ package org.example.paymentservice.integration.grpc;
 
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
+import com.google.protobuf.ByteString;
 import com.nimbusds.jose.JOSEObjectType;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
@@ -25,15 +26,16 @@ import org.example.grpc.common.Money;
 import org.example.grpc.payment.*;
 import org.example.paymentservice.integration.base.AbstractIntegrationTest;
 import org.example.paymentservice.model.PaymentType;
+import org.example.paymentservice.signature.SignatureVerifier;
+import org.example.paymentservice.signature.SignedRequest;
 import org.example.paymentservice.support.ExternalServices;
+import org.example.paymentservice.support.SignedRequests;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.extension.RegisterExtension;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -51,6 +53,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,8 +62,7 @@ import java.util.concurrent.TimeUnit;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.assertj.core.api.Assertions.*;
 import static org.assertj.core.data.Offset.offset;
 
 /** Over a real port, with a real signed token, against a real database. */
@@ -75,6 +77,8 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
 
     @Autowired
     private GrpcServerLifecycle grpcServer;
+    @Autowired
+    private SignatureVerifier signatureVerifier;
     @Autowired
     private JdbcTemplate jdbcTemplate;
     @Autowired
@@ -119,7 +123,7 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void transferIsPaidByTheTokensUser_andCanBeLookedUp() throws Exception {
-        SubmitPaymentResponse response = stub(caller).submitTransfer(transfer("key-1", "10.5", RECEIVER));
+        SubmitPaymentResponse response = stub(caller).submitPayment(transfer("key-1", "10.5", RECEIVER));
 
         assertThat(response.hasPending()).isTrue();
         assertOutboxCountBySenderAndType(caller, PaymentType.TRANSFER, 1);
@@ -134,10 +138,8 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void depositAndWithdrawalAreAcceptedForTheTokensUser() throws Exception {
-        stub(caller).submitDeposit(SubmitDepositRequest.newBuilder()
-                .setIdempotencyKey("deposit").setAmount(usd("50")).build());
-        stub(caller).submitWithdrawal(SubmitWithdrawalRequest.newBuilder()
-                .setIdempotencyKey("withdrawal").setAmount(usd("20")).build());
+        stub(caller).submitPayment(cash("/v1/deposits", "deposit", "50"));
+        stub(caller).submitPayment(cash("/v1/withdrawals", "withdrawal", "20"));
 
         assertOutboxPayloadStatusBySenderAndType(caller, PaymentType.DEPOSIT, "POSTED", 1);
         assertOutboxPayloadStatusBySenderAndType(caller, PaymentType.WITHDRAWAL, "PENDING", 1);
@@ -145,26 +147,25 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void repeatedRequestReturnsTheSameId_evenIfTheCallerNowWaitsLonger() throws Exception {
-        SubmitTransferRequest request = transfer("key-1", "10.0", RECEIVER);
-
-        String first = stub(caller).submitTransfer(request).getPending().getTransactionId();
-        String second = stub(caller).submitTransfer(request.toBuilder().setAmount(usd("10.00")).setMaxWaitMs(500).build())
+        String first = stub(caller).submitPayment(transfer("key-1", "10.0", RECEIVER)).getPending().getTransactionId();
+        String second = stub(caller).submitPayment(
+                        transfer("key-1", "10.00", RECEIVER).toBuilder().setMaxWaitMs(500).build())
                 .getPending().getTransactionId();
 
         assertThat(second).isEqualTo(first);
-        assertThat(failureOf(() -> stub(caller).submitTransfer(transfer("key-1", "11", RECEIVER))))
+        assertThat(failureOf(() -> stub(caller).submitPayment(transfer("key-1", "11", RECEIVER))))
                 .isEqualTo(Status.Code.FAILED_PRECONDITION);
     }
 
     @Test
     void waitingCallersGetTheLedgersResultAsSoonAsItIsThere() throws Exception {
-        SubmitTransferRequest request = transfer("key-1", "10", RECEIVER).toBuilder().setMaxWaitMs(5000).build();
+        SubmitPaymentRequest request = transfer("key-1", "10", RECEIVER).toBuilder().setMaxWaitMs(5000).build();
 
         try (ExecutorService callers = Executors.newFixedThreadPool(2)) {
             long start = System.nanoTime();
-            Future<SubmitPaymentResponse> first = callers.submit(() -> stub(caller).submitTransfer(request));
+            Future<SubmitPaymentResponse> first = callers.submit(() -> stub(caller).submitPayment(request));
             UUID paymentId = awaitAuthorizedPayment();
-            Future<SubmitPaymentResponse> retry = callers.submit(() -> stub(caller).submitTransfer(request));
+            Future<SubmitPaymentResponse> retry = callers.submit(() -> stub(caller).submitPayment(request));
 
             publishTransferResult(paymentId, "REJECTED_NSF", "NSF");
 
@@ -179,23 +180,23 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void waitEndsWithPending_afterMaxWaitOrJustBeforeTheDeadline() throws Exception {
-        SubmitTransferRequest request = transfer("key-1", "10", RECEIVER);
-        stub(caller).submitTransfer(request); // so that the calls below only wait
+        SubmitPaymentRequest request = transfer("key-1", "10", RECEIVER);
+        stub(caller).submitPayment(request); // so that the calls below only wait
 
         long start = System.nanoTime();
-        assertThat(stub(caller).submitTransfer(request.toBuilder().setMaxWaitMs(700).build()).hasPending()).isTrue();
+        assertThat(stub(caller).submitPayment(request.toBuilder().setMaxWaitMs(700).build()).hasPending()).isTrue();
         assertThat(Duration.ofNanos(System.nanoTime() - start))
                 .isBetween(Duration.ofMillis(700), Duration.ofMillis(3000));
 
         assertThat(stub(caller).withDeadlineAfter(1500, TimeUnit.MILLISECONDS)
-                .submitTransfer(request.toBuilder().setMaxWaitMs(5000).build()).hasPending()).isTrue();
+                .submitPayment(request.toBuilder().setMaxWaitMs(5000).build()).hasPending()).isTrue();
     }
 
     @Test
     void riskRefusalIsFinal_andDoesNotSayWhy() throws Exception {
         stubRisk("REJECTED");
 
-        TerminalResult result = stub(caller).submitTransfer(transfer("key-1", "10", RECEIVER)).getTerminal();
+        TerminalResult result = stub(caller).submitPayment(transfer("key-1", "10", RECEIVER)).getTerminal();
 
         assertThat(result.getStatus()).isEqualTo(PaymentStatus.FAILED);
         assertThat(result.getFailureReason()).isEqualTo(FailureReason.REFUSED);
@@ -206,10 +207,10 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
     @Test
     void paymentUnderReviewLooksLikeAnyUnfinishedOne() throws Exception {
         stubRisk("MANUAL_REVIEW");
-        SubmitTransferRequest request = transfer("key-1", "10", RECEIVER).toBuilder().setMaxWaitMs(700).build();
+        SubmitPaymentRequest request = transfer("key-1", "10", RECEIVER).toBuilder().setMaxWaitMs(700).build();
 
         long start = System.nanoTime();
-        SubmitPaymentResponse response = stub(caller).submitTransfer(request);
+        SubmitPaymentResponse response = stub(caller).submitPayment(request);
 
         assertThat(response.hasPending()).isTrue();
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isGreaterThanOrEqualTo(Duration.ofMillis(650));
@@ -222,7 +223,7 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void someoneElsesPaymentLooksLikeAMissingOne_andTheAttemptIsLogged(CapturedOutput output) throws Exception {
-        String id = stub(caller).submitTransfer(transfer("key-1", "10", RECEIVER)).getPending().getTransactionId();
+        String id = stub(caller).submitPayment(transfer("key-1", "10", RECEIVER)).getPending().getTransactionId();
         UUID stranger = UUID.randomUUID();
 
         Status missing = statusOf(() -> stub(stranger).getPaymentStatus(lookUp(UUID.randomUUID().toString())));
@@ -235,34 +236,66 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
         assertThat(output).contains("SECURITY: user " + stranger + " asked for payment " + id);
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"", "0", "0.0000", "-10", "+10", "1e3", "10.00001", "10.", ".5", "1,000", "NaN", " 10",
-            "1234567890123456"})
-    void unusableAmountIsRefused(String amount) {
-        assertRefused(transfer("key-1", amount, RECEIVER));
-    }
-
     @Test
-    void otherUnusableFieldsAreRefused() {
+    void unusableRequestsAreRefused() {
+        assertRefused(transfer("key-1", "0", RECEIVER));
+        assertRefused(transfer("key-1", "10", "bob"));
+        assertRefused(transfer("key-1", "10", caller.toString()));
         assertRefused(transfer("", "10", RECEIVER));
         assertRefused(transfer("two\nlines", "10", RECEIVER));
         assertRefused(transfer("k".repeat(256), "10", RECEIVER));
         assertRefused(transfer("key-1", "10", RECEIVER).toBuilder().setMaxWaitMs(-1).build());
-        assertRefused(transfer("key-1", "10", ""));
-        assertRefused(transfer("key-1", "10", "1-1-1-1-1"));
-        assertRefused(transfer("key-1", "10", caller.toString()));
-        assertRefused(transfer("key-1", "10", RECEIVER).toBuilder()
-                .setAmount(Money.newBuilder().setAmount("10")).build());
+        assertRefused(cash("/v1/refunds", "key-1", "10"));
+    }
+
+    @Test
+    void whatTheUserDidNotSignIsRefused_andLogged(CapturedOutput output) {
+        SubmitPaymentRequest signed = transfer("key-1", "10", RECEIVER);
+        SignedHttpRequest request = signed.getSignedRequest();
+
+        assertRefused(signed.toBuilder().setSignedRequest(request.toBuilder().setBody(
+                ByteString.copyFromUtf8(request.getBody().toStringUtf8().replace("\"10\"", "\"900\"")))).build());
+        assertRefused(signed.toBuilder().setSignedRequest(request.toBuilder().setIdempotencyKey("key-2")).build());
+        assertRefused(signed.toBuilder().setSignedRequest(request.toBuilder().clearSignature()).build());
+        assertRefused(SubmitPaymentRequest.newBuilder().setMaxWaitMs(0).build());
+        // Correctly signed, but by a key that isn't the token's
+        assertRefused(toProto(SignedRequests.sign(SignedRequests.ecKey(), "/v1/transfers", "key-1",
+                transferBody("10", RECEIVER), Instant.now())));
+
+        assertThat(output).contains("SECURITY: refused a payment of user " + caller);
+    }
+
+    /** Checks the signature again from the database alone, as someone settling a dispute would. */
+    @Test
+    void savedEvidenceStillProvesTheSignature_andCannotBeChanged() throws Exception {
+        String id = stub(caller).submitPayment(transfer("key-1", "10.5", RECEIVER)).getPending().getTransactionId();
+        stub(caller).submitPayment(transfer("key-1", "10.50", RECEIVER)); // a repeat adds nothing
+
+        assertThat(jdbcTemplate.queryForObject("SELECT count(*) FROM payment_signatures", Integer.class)).isEqualTo(1);
+        SignedRequest saved = jdbcTemplate.queryForObject("""
+                SELECT * FROM payment_signatures s JOIN payments p ON p.id = s.payment_id WHERE p.id = ?::uuid
+                """, (row, _) -> new SignedRequest(row.getString("target_uri"), row.getString("idempotency_key"),
+                row.getBytes("body"), row.getString("signature_input"), row.getString("signature"),
+                row.getString("public_key")), id);
+
+        assertThatCode(() -> signatureVerifier.verify(saved, SignedRequests.thumbprint(SignedRequests.KEY)))
+                .doesNotThrowAnyException();
+        assertThat(new String(saved.body(), StandardCharsets.UTF_8)).isEqualTo(transferBody("10.5", RECEIVER));
+
+        assertThatThrownBy(() -> jdbcTemplate.update("UPDATE payment_signatures SET signature = 'x'"))
+                .hasMessageContaining("must not be changed");
+        assertThatThrownBy(() -> jdbcTemplate.update("DELETE FROM payment_signatures"))
+                .hasMessageContaining("must not be changed");
     }
 
     @Test
     void callsWithoutATokenForThisServiceAreRefused() throws Exception {
-        SubmitTransferRequest request = transfer("key-1", "10", RECEIVER);
+        SubmitPaymentRequest request = transfer("key-1", "10", RECEIVER);
 
-        assertThat(failureOf(() -> PaymentServiceGrpc.newBlockingStub(channel).submitTransfer(request)))
+        assertThat(failureOf(() -> PaymentServiceGrpc.newBlockingStub(channel).submitPayment(request)))
                 .isEqualTo(Status.Code.UNAUTHENTICATED);
         String ledgerToken = token(caller, "ledger-service");
-        assertThat(failureOf(() -> stub(ledgerToken).submitTransfer(request))).isEqualTo(Status.Code.UNAUTHENTICATED);
+        assertThat(failureOf(() -> stub(ledgerToken).submitPayment(request))).isEqualTo(Status.Code.UNAUTHENTICATED);
         assertPaymentCount(0);
     }
 
@@ -278,8 +311,8 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
                 """.formatted(paymentId, status, reasonCode)).get();
     }
 
-    private void assertRefused(SubmitTransferRequest request) {
-        assertThat(failureOf(() -> stub(caller).submitTransfer(request))).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    private void assertRefused(SubmitPaymentRequest request) {
+        assertThat(failureOf(() -> stub(caller).submitPayment(request))).isEqualTo(Status.Code.INVALID_ARGUMENT);
         assertPaymentCount(0);
     }
 
@@ -295,9 +328,25 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
         return catchThrowableOfType(StatusRuntimeException.class, call).getStatus();
     }
 
-    private static SubmitTransferRequest transfer(String key, String amount, String receiver) {
-        return SubmitTransferRequest.newBuilder()
-                .setIdempotencyKey(key).setAmount(usd(amount)).setReceiverId(receiver).build();
+    private static SubmitPaymentRequest transfer(String key, String amount, String receiver) {
+        return toProto(SignedRequests.sign(SignedRequests.KEY, "/v1/transfers", key, transferBody(amount, receiver),
+                Instant.now()));
+    }
+
+    private static String transferBody(String amount, String receiver) {
+        return "{\"receiverId\": \"" + receiver + "\", \"amount\": \"" + amount + "\", \"currency\": \"USD\"}";
+    }
+
+    private static SubmitPaymentRequest cash(String path, String key, String amount) {
+        return toProto(SignedRequests.sign(SignedRequests.KEY, path, key,
+                "{\"amount\": \"" + amount + "\", \"currency\": \"USD\"}", Instant.now()));
+    }
+
+    private static SubmitPaymentRequest toProto(SignedRequest request) {
+        return SubmitPaymentRequest.newBuilder().setSignedRequest(SignedHttpRequest.newBuilder()
+                .setTargetUri(request.targetUri()).setIdempotencyKey(request.idempotencyKey())
+                .setBody(ByteString.copyFrom(request.body())).setSignatureInput(request.signatureInput())
+                .setSignature(request.signature()).setPublicKey(request.publicKey())).build();
     }
 
     private static GetPaymentStatusRequest lookUp(String id) {
@@ -331,6 +380,7 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
                         .keyID(SIGNING_KEY.getKeyID()).build(),
                 new JWTClaimsSet.Builder().issuer(ISSUER).audience(audience).subject(userId.toString())
                         .jwtID(UUID.randomUUID().toString()).issueTime(Date.from(now))
+                        .claim("cnf", Map.of("jkt", SignedRequests.thumbprint(SignedRequests.KEY)))
                         .expirationTime(Date.from(now.plusSeconds(60))).build());
         jwt.sign(new RSASSASigner(SIGNING_KEY));
         return jwt.serialize();

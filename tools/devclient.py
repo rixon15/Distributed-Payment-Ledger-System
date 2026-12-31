@@ -113,6 +113,16 @@ class DpopKey:
             claims["ath"] = sha256_b64(access_token)
         return sign_jwt({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.jwk}, claims, self._sign)
 
+    def sign_payment(self, url, body, key, age=0):
+        """RFC 9421: headers that prove this key asked for exactly this payment."""
+        digest = f"sha-256=:{base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()}:"
+        params = ('("@method" "@target-uri" "content-digest" "idempotency-key")'
+                  f';created={int(time.time()) - age};tag="payment-request"')
+        signed = "\n".join(('"@method": POST', f'"@target-uri": {url}', f'"content-digest": {digest}',
+                            f'"idempotency-key": {key}', f'"@signature-params": {params}'))
+        signature = base64.b64encode(self._sign(signed.encode())).decode()
+        return {"Content-Digest": digest, "Signature-Input": f"sig1={params}", "Signature": f"sig1=:{signature}:"}
+
 
 # --- HTTP -----------------------------------------------------------------------------------------------------------
 
@@ -242,13 +252,15 @@ class Session:
     def __init__(self, token, key):
         self.token, self.key = token, key
 
-    def request(self, method, path, proof=None, scheme="DPoP", body=None, key=None):
+    def request(self, method, path, proof=None, scheme="DPoP", body=None, key=None, signature=None):
+        """A request with an idempotency key is a payment, and is signed unless the caller brings signature headers."""
         url = GATEWAY + path
         headers = {"Authorization": f"{scheme} {self.token}", "DPoP": proof or self.key.proof(method, url, self.token)}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if key is not None:
             headers["Idempotency-Key"] = key
+            headers |= self.key.sign_payment(url, body or "", key) if signature is None else signature
         return send(method, url, headers, data=body.encode() if body is not None else None)
 
     def pay(self, path, amount, receiver=None, key=None):
@@ -587,6 +599,8 @@ def payment_checks(checks, alice, bob):
     if done in results:
         finish(payee, payee.pay("/v1/transfers", amount, payer_id))
 
+    signature_checks(checks, alice, bob, bob_id)
+
     checks.status("more than the velocity limit: 429", alice.pay("/v1/transfers", "2000000", bob_id), 429)
     checks.status("someone else's payment: 404, even for its receiver",
                   bob.request("GET", f"/v1/payments/{first.json()['id']}"), 404)
@@ -607,6 +621,39 @@ def payment_checks(checks, alice, bob):
         SELECT t.reference_id FROM transactions t JOIN postings p ON p.transaction_id = t.id
         GROUP BY t.id HAVING sum(CASE p.direction WHEN 'DEBIT' THEN p.amount ELSE -p.amount END) <> 0;""").split()
     checks.that("every transaction's debits equal its credits", not unbalanced, unbalanced)
+
+
+def signature_checks(checks, alice, bob, bob_id):
+    """The gateway passes signatures on unchecked, so every refusal here comes from payment-service."""
+    checks.section("5. Signed payments")
+    path, url = "/v1/transfers", GATEWAY + "/v1/transfers"
+    small = json.dumps({"receiverId": bob_id, "amount": "1", "currency": "USD"})
+    large = small.replace('"1"', '"900"')
+    cash, key, before = '{"amount": "1", "currency": "USD"}', str(uuid.uuid4()), usd(alice)
+
+    def digest_of(body):
+        return {"Content-Digest": alice.key.sign_payment(url, body, key)["Content-Digest"]}
+
+    signed = alice.key.sign_payment(url, small, key)
+    for name, args in (
+            ("not signed", {"body": small, "signature": {}}),
+            ("amount changed after signing", {"body": large, "signature": signed | digest_of(large)}),
+            ("signature reused with a new idempotency key",
+             {"body": small, "signature": signed, "key": str(uuid.uuid4())}),
+            ("signed by another user's key", {"body": small, "signature": bob.key.sign_payment(url, small, key)}),
+            ("signed 90 seconds ago", {"body": small, "signature": alice.key.sign_payment(url, small, key, age=90)})):
+        checks.status(f"{name}: 400", alice.request("POST", path, **{"key": key, **args}), 400)
+    checks.status("deposit sent as a withdrawal: 400", alice.request(
+        "POST", "/v1/withdrawals", body=cash, key=key,
+        signature=alice.key.sign_payment(GATEWAY + "/v1/deposits", cash, key)), 400)
+    checks.that("none of them moved money", usd(alice) == before, (usd(alice), before))
+
+    result = finish(alice, alice.request("POST", path, body=small, key=key, signature=signed))
+    checks.that("the original still goes through with that key", result == ("COMPLETED", None), result)
+    saved = psql("payment_db", f"""
+        SELECT s.public_key::json->>'x' FROM payment_signatures s JOIN payments p ON p.id = s.payment_id
+        WHERE p.idempotency_key = '{key}';""")
+    checks.that("the signature is kept with the payment", saved == alice.key.jwk["x"], saved)
 
 
 def ledger_out_of_reach(checks, session):

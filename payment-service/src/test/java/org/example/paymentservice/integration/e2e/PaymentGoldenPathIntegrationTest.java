@@ -1,5 +1,6 @@
 package org.example.paymentservice.integration.e2e;
 
+import org.example.paymentservice.support.SignedRequests;
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import org.example.paymentservice.dto.PaymentRequest;
@@ -78,7 +79,7 @@ class PaymentGoldenPathIntegrationTest extends AbstractIntegrationTest {
                 "USD"
         );
 
-        paymentService.processPayment(senderId, request);
+        paymentService.processPayment(senderId, request, SignedRequests.any());
 
         awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
         assertPaymentRow(senderId, receiverId, PaymentType.TRANSFER, idempotencyKey, "100.0000", "USD");
@@ -98,7 +99,7 @@ class PaymentGoldenPathIntegrationTest extends AbstractIntegrationTest {
                 "USD"
         );
 
-        paymentService.processPayment(senderId, request);
+        paymentService.processPayment(senderId, request, SignedRequests.any());
 
         awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
         assertPaymentRow(senderId, senderId, PaymentType.DEPOSIT, idempotencyKey, "50.0000", "USD");
@@ -118,7 +119,7 @@ class PaymentGoldenPathIntegrationTest extends AbstractIntegrationTest {
                 "USD"
         );
 
-        paymentService.processPayment(senderId, request);
+        paymentService.processPayment(senderId, request, SignedRequests.any());
 
         awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
         assertPaymentRow(senderId, senderId, PaymentType.WITHDRAWAL, idempotencyKey, "10.0000", "USD");

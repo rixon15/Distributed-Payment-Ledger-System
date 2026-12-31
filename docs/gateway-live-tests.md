@@ -74,7 +74,10 @@ Debezium and restarts the two Redis containers). The rest are done by hand.
 
 ## 5. Tamper resistance (PR C)
 
-- [ ] Signed transfer with the amount or receiver changed afterwards → refused
+- [ ] **auto** Unsigned, changed after signing, reused with a new idempotency key, signed by someone else, older than
+      60s, or a deposit sent as a withdrawal → 400, no money moved
+- [ ] **auto** The untouched request still goes through, and its signature is stored in `payment_signatures`
+- [ ] `payment-service` logged a `SECURITY:` line for each refused signature
 - [ ] Consent screen shows the exact amount and receiver
 - [ ] Approval for one transfer used for a different one → refused
 

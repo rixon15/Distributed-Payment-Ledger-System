@@ -9,11 +9,12 @@ import "google/protobuf/timestamp.proto";
 import "common.proto";
 
 // The paying user is always the subject of the verified token, never a field of a request.
-// RESOURCE_EXHAUSTED means the user has reached a limit. Nothing was saved, and the description may be shown to them.
 service PaymentService {
-  rpc SubmitTransfer(SubmitTransferRequest) returns (SubmitPaymentResponse);
-  rpc SubmitDeposit(SubmitDepositRequest) returns (SubmitPaymentResponse);
-  rpc SubmitWithdrawal(SubmitWithdrawalRequest) returns (SubmitPaymentResponse);
+  // Transfer, deposit or withdrawal: the signed URL says which.
+  // INVALID_ARGUMENT     wrong signature or wrong content. Nothing was saved, and the description may be shown.
+  // FAILED_PRECONDITION  the idempotency key belongs to a different request.
+  // RESOURCE_EXHAUSTED   the user has reached a limit. Nothing was saved, and the description may be shown.
+  rpc SubmitPayment(SubmitPaymentRequest) returns (SubmitPaymentResponse);
   // NOT_FOUND for a payment of another user too, so that a caller can't find out which ids exist.
   rpc GetPaymentStatus(GetPaymentStatusRequest) returns (GetPaymentStatusResponse);
 }
@@ -37,29 +38,27 @@ enum FailureReason {
   REFUSED = 3;
 }
 
-// In every request:
-//   idempotency_key  1 to 255 visible ASCII characters, unique per user. Repeating a request with its key returns the
-//                    existing payment; using the key for a different request is FAILED_PRECONDITION.
-//   amount           plain decimal, above zero, at most 4 decimals.
-//   max_wait_ms      how long to wait for a final result before answering "pending"; 0 = don't wait, at most 5000 is
-//                    used. Never outlasts the call's deadline. May differ between repeats.
-message SubmitTransferRequest {
-  string receiver_id = 1;
+message SubmitPaymentRequest {
+  SignedHttpRequest signed_request = 1;
+  // How long to wait for a final result before answering "pending"; 0 = don't wait, at most 5000 is used. Never
+  // outlasts the call's deadline. Not signed: it is the gateway's choice and doesn't change the payment.
+  int32 max_wait_ms = 2;
+}
+
+// The client's request as it signed it (RFC 9421). There are deliberately no separate fields for amount or receiver:
+// payment-service reads them from the signed body, so nothing the gateway adds or changes can have an effect.
+message SignedHttpRequest {
+  // Full URL, on the gateway's public address
+  string target_uri = 1;
+  // 1 to 255 visible ASCII characters, unique per user. Repeating a request with its key returns the existing payment.
   string idempotency_key = 2;
-  org.example.gateway.common.Money amount = 3;
-  int32  max_wait_ms = 4;
-}
-
-message SubmitDepositRequest {
-  string idempotency_key = 1;
-  org.example.gateway.common.Money amount = 2;
-  int32  max_wait_ms = 3;
-}
-
-message SubmitWithdrawalRequest {
-  string idempotency_key = 1;
-  org.example.gateway.common.Money amount = 2;
-  int32  max_wait_ms = 3;
+  // Exact bytes. Decoding and encoding the JSON again would break the signature.
+  bytes body = 3;
+  // The headers of the same names
+  string signature_input = 4;
+  string signature = 5;
+  // Public JWK. Not trusted by itself: it must be the key the internal token is bound to (cnf.jkt).
+  string public_key = 6;
 }
 
 message SubmitPaymentResponse {

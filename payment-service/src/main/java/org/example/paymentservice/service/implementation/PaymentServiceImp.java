@@ -5,12 +5,15 @@ import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
-import org.example.paymentservice.core.exception.InvalidTransferException;
+import org.example.paymentservice.core.exception.InvalidPaymentException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
 import org.example.paymentservice.core.exception.VelocityLimitExceededException;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.*;
 import org.example.paymentservice.repository.PaymentRepository;
+import org.example.paymentservice.repository.PaymentSignatureRepository;
+import org.example.paymentservice.signature.SignatureVerifier;
+import org.example.paymentservice.signature.SignedRequest;
 import org.example.paymentservice.service.PaymentService;
 import org.example.paymentservice.service.RequestFingerprint;
 import org.example.paymentservice.service.strategy.PaymentStrategy;
@@ -24,6 +27,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
 
@@ -44,6 +48,7 @@ import java.util.*;
 public class PaymentServiceImp implements PaymentService {
 
     private final PaymentRepository paymentRepository;
+    private final PaymentSignatureRepository signatureRepository;
     private final List<PaymentStrategy> strategyList;
     private final RestClient restClient;
     private final TransactionTemplate tx;
@@ -82,7 +87,7 @@ public class PaymentServiceImp implements PaymentService {
      * key on user and idempotency key is what makes sure only one of several identical requests gets that far.
      */
     @Override
-    public Payment processPayment(UUID senderId, PaymentRequest request) {
+    public Payment processPayment(UUID senderId, PaymentRequest request, SignedRequest signedRequest) {
 
         PaymentStrategy strategy = strategyMap.get(request.type());
 
@@ -92,7 +97,7 @@ public class PaymentServiceImp implements PaymentService {
 
         if (request.type() == PaymentType.TRANSFER && senderId.equals(request.receiverId())) {
             log.warn("Blocked self-transfer attempt for user: {}", senderId);
-            throw new InvalidTransferException("You cannot transfer money to your own account.");
+            throw new InvalidPaymentException("You cannot transfer money to your own account.");
         }
 
         String fingerprint = RequestFingerprint.of(request);
@@ -107,7 +112,7 @@ public class PaymentServiceImp implements PaymentService {
         Payment payment;
 
         try {
-            Creation creation = tx.execute(_ -> create(senderId, request, fingerprint));
+            Creation creation = tx.execute(_ -> create(senderId, request, fingerprint, signedRequest));
 
             if (!creation.isNew()) {
                 return repeated(creation.payment(), fingerprint);
@@ -161,7 +166,7 @@ public class PaymentServiceImp implements PaymentService {
     private record Creation(Payment payment, boolean isNew) {
     }
 
-    private Creation create(UUID senderId, PaymentRequest request, String fingerprint) {
+    private Creation create(UUID senderId, PaymentRequest request, String fingerprint, SignedRequest signedRequest) {
         if (velocityLimiter.appliesTo(request.type())) {
             velocityLimiter.lock(senderId);
 
@@ -176,7 +181,22 @@ public class PaymentServiceImp implements PaymentService {
             velocityLimiter.check(senderId, request);
         }
 
-        return new Creation(paymentRepository.saveAndFlush(newPayment(senderId, request, fingerprint)), true);
+        Payment payment = paymentRepository.saveAndFlush(newPayment(senderId, request, fingerprint));
+        signatureRepository.save(evidence(payment, signedRequest));
+
+        return new Creation(payment, true);
+    }
+
+    private static PaymentSignature evidence(Payment payment, SignedRequest request) {
+        return PaymentSignature.builder()
+                .paymentId(payment.getId())
+                .targetUri(request.targetUri())
+                .body(request.body())
+                .signatureInput(request.signatureInput())
+                .signature(request.signature())
+                .publicKey(SignatureVerifier.essentialKey(request.publicKey()))
+                .createdAt(Instant.now())
+                .build();
     }
 
     private static Payment newPayment(UUID senderId, PaymentRequest request, String fingerprint) {

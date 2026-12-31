@@ -119,9 +119,10 @@ sequenceDiagram
     participant Redis
     participant Ledger as Ledger Service
     participant DB_L as Ledger DB
-    GW ->> Pay: gRPC SubmitTransfer (user from the internal JWT)
+    GW ->> Pay: gRPC SubmitPayment (user from the internal JWT)
     activate Pay
-    Pay ->> DB_P: Insert Payment (PENDING), unique per user and idempotency key
+    Pay ->> Pay: Check the user's signature, read the payment from the signed bytes
+    Pay ->> DB_P: Insert Payment (PENDING) & signature, unique per user and idempotency key
     Pay ->> Risk: POST /evaluate
     Risk -->> Pay: 200 OK (APPROVED)
     Pay ->> DB_P: Save Payment (AUTHORIZED) & Outbox Event
@@ -196,7 +197,7 @@ sequenceDiagram
 ## Payment Service (Orchestrator)
 
 * Handles:
-    * request validation
+    * request validation, including the user's signature on every payment
     * idempotency
     * velocity limits
     * external integrations
@@ -230,6 +231,8 @@ They limit what someone can do with a stolen session. Every window is rolling, a
 |---------------|:-------------------------:|
 | payments      | Immutable business events |
 | outbox_events | Reliable event publishing |
+| payment_signatures | What the user signed for each payment, insert-only |
+| payment_reviews | Decisions by operators |
 
 ## Ledger Service (Source of Truth)
 

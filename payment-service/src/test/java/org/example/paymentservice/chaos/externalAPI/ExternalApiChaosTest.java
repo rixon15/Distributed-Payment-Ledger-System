@@ -1,5 +1,6 @@
 package org.example.paymentservice.chaos.externalAPI;
 
+import org.example.paymentservice.support.SignedRequests;
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import org.example.paymentservice.dto.PaymentRequest;
@@ -89,8 +90,7 @@ class ExternalApiChaosTest {
 
     @BeforeEach
     void resetStateAndStubDependencies() {
-        jdbcTemplate.execute("DELETE FROM outbox_events");
-        jdbcTemplate.execute("DELETE FROM payments");
+        jdbcTemplate.execute("TRUNCATE TABLE outbox_events, payments CASCADE");
 
     }
 
@@ -104,7 +104,7 @@ class ExternalApiChaosTest {
         String key = "risk-timeout-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, transferRequest(key));
+        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
@@ -122,7 +122,7 @@ class ExternalApiChaosTest {
         String key = "risk-garbage-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, transferRequest(key));
+        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
@@ -138,7 +138,7 @@ class ExternalApiChaosTest {
         String key = "bank-timeout-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, transferRequest(key));
+        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
@@ -155,7 +155,7 @@ class ExternalApiChaosTest {
         String key = "bank-garbage-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, transferRequest(key));
+        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);

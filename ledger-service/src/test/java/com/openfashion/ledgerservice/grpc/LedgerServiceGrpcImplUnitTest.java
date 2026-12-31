@@ -59,7 +59,7 @@ class LedgerServiceGrpcImplUnitTest {
     void setUp() throws Exception {
         JwtTokenVerifier verifier = mock(JwtTokenVerifier.class);
         when(verifier.verify("user-token")).thenReturn(new AuthenticatedPrincipal(USER_ID.toString(),
-                Set.of("ledger-service"), Set.of(), "jti", Instant.now(), Instant.now().plusSeconds(60)));
+                Set.of("ledger-service"), Set.of(), "jti", Instant.now(), Instant.now().plusSeconds(60), null));
 
         String serverName = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(serverName)

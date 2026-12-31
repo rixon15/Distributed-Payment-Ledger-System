@@ -1,5 +1,7 @@
 package org.example.gatewayservice.payment;
 
+import io.swagger.v3.oas.annotations.Parameter;
+import io.swagger.v3.oas.annotations.enums.ParameterIn;
 import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -26,6 +28,15 @@ import java.lang.annotation.Target;
         content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = Problem.class)))
 @ApiResponse(responseCode = "429", description = "`payment_limit_reached`: nothing was saved, the key may be used again later",
         content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = Problem.class)))
+@Parameter(name = SignedRequestFactory.CONTENT_DIGEST, in = ParameterIn.HEADER, required = true,
+        schema = @Schema(type = "string"), description = "Hash of the exact body: `sha-256=:<base64>:`")
+@Parameter(name = SignedRequestFactory.SIGNATURE_INPUT, in = ParameterIn.HEADER, required = true,
+        schema = @Schema(type = "string"), description = "RFC 9421. Must cover exactly these four parts: "
+        + "`sig1=(\"@method\" \"@target-uri\" \"content-digest\" \"idempotency-key\");created=<unix seconds>;"
+        + "tag=\"payment-request\"`. Accepted for 60 seconds; a repeated request is signed again.")
+@Parameter(name = SignedRequestFactory.SIGNATURE, in = ParameterIn.HEADER, required = true,
+        schema = @Schema(type = "string"), description = "RFC 9421: `sig1=:<base64>:`, made with the DPoP key "
+        + "(ES256 for P-256 keys, PS256 for RSA keys)")
 @interface SubmitsPayment {
 
     String OUTCOME_UNKNOWN = """

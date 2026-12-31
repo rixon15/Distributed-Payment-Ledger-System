@@ -2,6 +2,8 @@ package org.example.grpcauth;
 
 import org.example.grpcauth.exception.InsufficientScopeException;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Set;
@@ -15,6 +17,8 @@ import java.util.Set;
  * @param tokenId   the {@code jti} claim
  * @param issuedAt  the {@code iat} claim
  * @param expiresAt the {@code exp} claim
+ * @param keyThumbprint the {@code cnf.jkt} claim: RFC 7638 thumbprint of the client's own key, {@code null} if the
+ *                      token isn't bound to one. Not checked here, for services that verify signatures of the client.
  */
 public record AuthenticatedPrincipal(
         String subject,
@@ -22,7 +26,8 @@ public record AuthenticatedPrincipal(
         Set<String> scopes,
         String tokenId,
         Instant issuedAt,
-        Instant expiresAt
+        Instant expiresAt,
+        @Nullable String keyThumbprint
 ) {
 
     public AuthenticatedPrincipal {

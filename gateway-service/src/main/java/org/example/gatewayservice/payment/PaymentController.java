@@ -15,8 +15,6 @@ import org.example.gatewayservice.core.error.GrpcStatusHttpMapper;
 import org.example.gatewayservice.core.openapi.CommonErrors;
 import org.example.gatewayservice.core.openapi.Problem;
 import org.example.gatewayservice.grpc.CircuitOpenException;
-import org.example.grpc.common.CurrencyType;
-import org.example.grpc.common.Money;
 import org.example.grpc.payment.*;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -31,11 +29,10 @@ import java.time.Instant;
 import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 
 /**
  * Submits payments and reports on them. The payer is never part of a request: payment-service takes it from the
- * internal token.
+ * internal token, and the payment itself from what the client signed.
  *
  * <p>A submission answers 201 once the payment has ended, whether it completed or failed, and 202 while it goes on.
  * A refused payment is not an HTTP error, because the request itself was handled and the payment can be looked up.
@@ -53,6 +50,7 @@ public class PaymentController {
 
     private final PaymentServiceGrpc.PaymentServiceBlockingStub paymentServiceStub;
     private final PaymentProperties properties;
+    private final SignedRequestFactory signedRequestFactory;
 
     @Operation(summary = "Pay another user", description = SubmitsPayment.OUTCOME_UNKNOWN)
     @SubmitsPayment
@@ -61,12 +59,7 @@ public class PaymentController {
             @Parameter(description = IDEMPOTENCY_KEY_DESCRIPTION, schema = @Schema(minLength = 1, maxLength = 255))
             @RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
             @Valid @RequestBody TransferRequest request) {
-        return submit(stub -> stub.submitTransfer(SubmitTransferRequest.newBuilder()
-                .setReceiverId(request.receiverId())
-                .setIdempotencyKey(idempotencyKey)
-                .setAmount(money(request.amount(), request.currency()))
-                .setMaxWaitMs(maxWaitMs())
-                .build()));
+        return submit(idempotencyKey);
     }
 
     @Operation(summary = "Move money from the caller's bank to their balance", description = SubmitsPayment.OUTCOME_UNKNOWN)
@@ -76,11 +69,7 @@ public class PaymentController {
             @Parameter(description = IDEMPOTENCY_KEY_DESCRIPTION, schema = @Schema(minLength = 1, maxLength = 255))
             @RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
             @Valid @RequestBody CashRequest request) {
-        return submit(stub -> stub.submitDeposit(SubmitDepositRequest.newBuilder()
-                .setIdempotencyKey(idempotencyKey)
-                .setAmount(money(request.amount(), request.currency()))
-                .setMaxWaitMs(maxWaitMs())
-                .build()));
+        return submit(idempotencyKey);
     }
 
     @Operation(summary = "Move money from the caller's balance to their bank", description = SubmitsPayment.OUTCOME_UNKNOWN)
@@ -90,11 +79,7 @@ public class PaymentController {
             @Parameter(description = IDEMPOTENCY_KEY_DESCRIPTION, schema = @Schema(minLength = 1, maxLength = 255))
             @RequestHeader(IDEMPOTENCY_KEY) String idempotencyKey,
             @Valid @RequestBody CashRequest request) {
-        return submit(stub -> stub.submitWithdrawal(SubmitWithdrawalRequest.newBuilder()
-                .setIdempotencyKey(idempotencyKey)
-                .setAmount(money(request.amount(), request.currency()))
-                .setMaxWaitMs(maxWaitMs())
-                .build()));
+        return submit(idempotencyKey);
     }
 
     @Operation(summary = "Look up one of the caller's own payments")
@@ -121,13 +106,21 @@ public class PaymentController {
         return Instant.ofEpochSecond(timestamp.getSeconds(), timestamp.getNanos());
     }
 
-    private ResponseEntity<SubmittedPaymentResponse> submit(
-            Function<PaymentServiceGrpc.PaymentServiceBlockingStub, SubmitPaymentResponse> call) {
+    /**
+     * The parsed body was only needed to tell the client about wrong fields. payment-service reads the payment from
+     * the signed bytes itself, so nothing decided here can change it.
+     */
+    private ResponseEntity<SubmittedPaymentResponse> submit(String idempotencyKey) {
+        SubmitPaymentRequest request = SubmitPaymentRequest.newBuilder()
+                .setSignedRequest(signedRequestFactory.create(idempotencyKey))
+                .setMaxWaitMs(maxWaitMs())
+                .build();
         SubmitPaymentResponse response;
 
         try {
-            response = call.apply(paymentServiceStub.withDeadlineAfter(
-                    properties.submitDeadline().toMillis(), TimeUnit.MILLISECONDS));
+            response = paymentServiceStub
+                    .withDeadlineAfter(properties.submitDeadline().toMillis(), TimeUnit.MILLISECONDS)
+                    .submitPayment(request);
         } catch (StatusRuntimeException e) {
             throw translate(e);
         }
@@ -193,10 +186,6 @@ public class PaymentController {
 
     private static String failureReason(FailureReason reason) {
         return reason == FailureReason.FAILURE_REASON_UNSPECIFIED ? null : reason.name();
-    }
-
-    private static Money money(String amount, String currency) {
-        return Money.newBuilder().setAmount(amount).setCurrency(CurrencyType.valueOf(currency)).build();
     }
 
     private int maxWaitMs() {

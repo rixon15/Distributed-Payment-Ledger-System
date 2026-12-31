@@ -17,7 +17,7 @@ class GrpcAuthContextTest {
 
     private static final AuthenticatedPrincipal PRINCIPAL = new AuthenticatedPrincipal(
             TestTokens.SUBJECT, Set.of(TestTokens.AUDIENCE), Set.of("ledger:read"), "jti-1",
-            Instant.parse("2026-09-24T12:00:00Z"), Instant.parse("2026-09-24T12:01:00Z"));
+            Instant.parse("2026-09-24T12:00:00Z"), Instant.parse("2026-09-24T12:01:00Z"), null);
 
     @Test
     void isEmptyOutsideCall() {

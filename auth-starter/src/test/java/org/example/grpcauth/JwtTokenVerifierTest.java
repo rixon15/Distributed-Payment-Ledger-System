@@ -91,6 +91,21 @@ class JwtTokenVerifierTest {
     }
 
     @Test
+    void readsTheThumbprintOfTheClientsKey() throws Exception {
+        String bound = sign(KEY, claims(NOW).claim("cnf", Map.of("jkt", "thumbprint")).build());
+
+        assertThat(verifier.verify(bound).keyThumbprint()).isEqualTo("thumbprint");
+        assertThat(verifier.verify(sign(KEY, claims(NOW).build())).keyThumbprint()).isNull();
+    }
+
+    @Test
+    void rejectsAKeyBindingItCannotRead() {
+        for (Object cnf : List.of("thumbprint", Map.of(), Map.of("jkt", 1), Map.of("jkt", " "), Map.of("x5t#S256", "a"))) {
+            assertRejected(sign(KEY, claims(NOW).claim("cnf", cnf).build()), "cnf claim must");
+        }
+    }
+
+    @Test
     void rejectsMissingOrWrongTokenType() {
         assertRejected(sign(KEY, header(KEY).type(null).build(), claims(NOW).build()), "typ");
         assertRejected(sign(KEY, header(KEY).type(JOSEObjectType.JWT).build(), claims(NOW).build()), "typ");
