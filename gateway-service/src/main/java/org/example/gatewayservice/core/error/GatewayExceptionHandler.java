@@ -2,6 +2,7 @@ package org.example.gatewayservice.core.error;
 
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import org.example.gatewayservice.grpc.CircuitOpenException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
@@ -15,6 +16,7 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -32,7 +34,7 @@ public class GatewayExceptionHandler extends ResponseEntityExceptionHandler {
 
 
     @ExceptionHandler(StatusRuntimeException.class)
-    public ProblemDetail handleDownstreamStatus(StatusRuntimeException e) {
+    public ResponseEntity<ProblemDetail> handleDownstreamStatus(StatusRuntimeException e) {
         Status status = e.getStatus();
         // The client's own credentials were already accepted by PhantomTokenFilter. A service rejecting the internal
         // token is a fault between the gateway and that service, which a 401 would blame on the client.
@@ -40,14 +42,21 @@ public class GatewayExceptionHandler extends ResponseEntityExceptionHandler {
                 ? HttpStatus.BAD_GATEWAY
                 : GrpcStatusHttpMapper.toHttpStatus(status.getCode());
 
-        if (httpStatus.is5xxServerError()) logger.warn("Downstream gRPC call failed with " + status, e);
+        OptionalLong retryAfter = CircuitOpenException.retryAfterSeconds(status);
+
+        // An open breaker was logged when it opened, one line per refused request would only bury that
+        if (httpStatus.is5xxServerError() && retryAfter.isEmpty())
+            logger.warn("Downstream gRPC call failed with " + status, e);
 
         ProblemDetail problem = ProblemDetail.forStatus(httpStatus);
 
         if (CLIENT_SAFE_DESCRIPTION_CODES.contains(status.getCode()) && status.getDescription() != null)
             problem.setDetail(status.getDescription());
 
-        return problem;
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(httpStatus);
+        retryAfter.ifPresent(seconds -> response.header(HttpHeaders.RETRY_AFTER, Long.toString(seconds)));
+
+        return response.body(problem);
     }
 
     /** Names every wrong field, so a client can fix them all at once. */

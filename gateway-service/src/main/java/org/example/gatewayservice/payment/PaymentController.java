@@ -6,6 +6,7 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.example.gatewayservice.core.error.GrpcStatusHttpMapper;
+import org.example.gatewayservice.grpc.CircuitOpenException;
 import org.example.grpc.common.CurrencyType;
 import org.example.grpc.common.Money;
 import org.example.grpc.payment.*;
@@ -19,6 +20,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.net.URI;
 import java.time.Instant;
+import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -116,6 +118,9 @@ public class PaymentController {
     /**
      * Separates "refused, nothing happened" from "we can't tell". In the second case payment-service may have saved
      * the payment and still be working on it, so a client that starts over with a new key could pay twice.
+     *
+     * <p>A call refused by the open circuit breaker belongs to the second case too. This call was never sent, but it
+     * may be the repeat of one that was.
      */
     private static RuntimeException translate(StatusRuntimeException e) {
         return switch (e.getStatus().getCode()) {
@@ -131,7 +136,11 @@ public class PaymentController {
     }
 
     private static ErrorResponseException outcomeUnknown(StatusRuntimeException e) {
-        log.warn("Outcome of a payment submission is unknown: {}", e.getStatus(), e);
+        OptionalLong retryAfter = CircuitOpenException.retryAfterSeconds(e.getStatus());
+
+        if (retryAfter.isEmpty()) {
+            log.warn("Outcome of a payment submission is unknown: {}", e.getStatus(), e);
+        }
 
         ErrorResponseException problem = problem(GrpcStatusHttpMapper.toHttpStatus(e.getStatus().getCode()),
                 "payment_outcome_unknown",
@@ -139,7 +148,7 @@ public class PaymentController {
                         + "find out. A new key could pay twice.", e);
 
         if (e.getStatus().getCode() == Status.Code.UNAVAILABLE) {
-            problem.getHeaders().set(HttpHeaders.RETRY_AFTER, "1");
+            problem.getHeaders().set(HttpHeaders.RETRY_AFTER, Long.toString(retryAfter.orElse(1)));
         }
         return problem;
     }

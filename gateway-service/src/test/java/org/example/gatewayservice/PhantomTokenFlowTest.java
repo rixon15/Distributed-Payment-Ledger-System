@@ -6,6 +6,7 @@ import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.Status;
@@ -19,6 +20,7 @@ import org.example.gatewayservice.auth.PhantomTokenResolver;
 import org.example.gatewayservice.auth.ResolvedTokenContext;
 import org.example.gatewayservice.auth.TokenCacheService;
 import org.example.gatewayservice.core.config.GatewayProperties;
+import org.example.gatewayservice.grpc.CircuitBreakerClientInterceptor;
 import org.example.gatewayservice.routing.RouteAudienceResolver;
 import org.example.gatewayservice.support.DpopProofs;
 import org.example.grpc.auth.AuthServiceGrpc;
@@ -69,6 +71,7 @@ class PhantomTokenFlowTest {
     private final AtomicReference<Status> authFailure = new AtomicReference<>();
     private final Map<String, String> redisEntries = new ConcurrentHashMap<>();
     private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+    private final CircuitBreaker authBreaker = CircuitBreaker.ofDefaults("auth-service");
 
     private RedisTemplate<String, String> redisTemplate;
     private Server authServer;
@@ -92,7 +95,8 @@ class PhantomTokenFlowTest {
 
         PhantomTokenResolver resolver = new PhantomTokenResolver(
                 new TokenCacheService(redisTemplate, jsonMapper), new DpopProofValidator(),
-                new DpopReplayGuard(redisTemplate), AuthServiceGrpc.newBlockingStub(authChannel));
+                new DpopReplayGuard(redisTemplate), AuthServiceGrpc.newBlockingStub(authChannel)
+                        .withInterceptors(new CircuitBreakerClientInterceptor(authBreaker, Duration.ofSeconds(10))));
 
         mockMvc = MockMvcBuilders.standaloneSetup(new EchoTokenController())
                 .addFilters(new PhantomTokenFilter(
@@ -125,6 +129,18 @@ class PhantomTokenFlowTest {
         request("/v1/transfers")
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(header().doesNotExist("WWW-Authenticate"));
+    }
+
+    @Test
+    void openAuthBreaker_isInvisibleToCachedTokens_andTellsOthersWhenToRetry() throws Exception {
+        request("/v1/balance").andExpect(status().isOk());
+        authBreaker.transitionToOpenState();
+
+        request("/v1/balance").andExpect(status().isOk());
+        request("/v1/transfers")
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Retry-After", "10"));
+        assertThat(exchanges).hasSize(1);
     }
 
     @Test

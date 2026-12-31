@@ -1,8 +1,11 @@
 package org.example.gatewayservice.payment;
 
 import com.google.protobuf.Timestamp;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.grpc.*;
 import io.grpc.stub.StreamObserver;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.example.gatewayservice.auth.InternalToken;
 import org.example.gatewayservice.auth.PhantomTokenResolver;
 import org.example.grpc.common.CurrencyType;
@@ -65,6 +68,10 @@ class PaymentControllerIntegrationTest {
     private PhantomTokenResolver phantomTokenResolver;
     @Autowired
     private MockMvc mockMvc;
+    @Autowired
+    private CircuitBreakerRegistry circuitBreakers;
+    @Autowired
+    private MeterRegistry meterRegistry;
 
     @DynamicPropertySource
     static void paymentServiceAddress(DynamicPropertyRegistry registry) {
@@ -73,6 +80,7 @@ class PaymentControllerIntegrationTest {
 
     @BeforeEach
     void setUp() {
+        circuitBreakers.getAllCircuitBreakers().forEach(CircuitBreaker::reset);
         PAYMENTS.received.clear();
         PAYMENTS.answer = observer -> complete(observer, pending());
         when(phantomTokenResolver.resolve(any())).thenReturn(new InternalToken("payment-service", "internal-jwt"));
@@ -150,6 +158,25 @@ class PaymentControllerIntegrationTest {
 
         PAYMENTS.answer = observer -> observer.onError(Status.INTERNAL.asRuntimeException());
         submit("/v1/transfers", TRANSFER).andExpect(header().doesNotExist("Retry-After"));
+    }
+
+    @Test
+    void failingPaymentService_isNoLongerCalled_andKeysMustStillBeKept() throws Exception {
+        PAYMENTS.answer = observer -> observer.onError(Status.UNAVAILABLE.asRuntimeException());
+        for (int i = 0; i < 20; i++) submit("/v1/transfers", TRANSFER);
+        PAYMENTS.received.clear();
+
+        assertOutcomeUnknown(submit("/v1/transfers", TRANSFER), 503)
+                .andExpect(header().string("Retry-After", "10"));
+        lookUp(ID)
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Retry-After", "10"))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+
+        assertThat(PAYMENTS.received).isEmpty();
+        assertThat(circuitBreakers.circuitBreaker("ledger-service").getState()).isEqualTo(CircuitBreaker.State.CLOSED);
+        assertThat(meterRegistry.get("resilience4j.circuitbreaker.state")
+                .tags("name", "payment-service", "state", "open").gauge().value()).isEqualTo(1);
     }
 
     @Test

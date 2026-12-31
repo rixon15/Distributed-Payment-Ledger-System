@@ -46,6 +46,8 @@ Debezium and restarts the two Redis containers). The rest are done by hand.
 - [ ] **auto\*** ledger Redis down → `/v1/balance` gives 503, not 504, and never an old balance
 - [ ] authorization-service down → a cached token works until it expires, a new one gets 503
 - [ ] ledger-service down → 503
+- [ ] ...and after 20 balance requests the answers carry `Retry-After: 10`, the gateway logs `CLOSED to OPEN` once, and
+      payments are still accepted. Start the ledger → balances work again within about 10 seconds
 - [ ] Postgres down → 503, or 504 if the ledger is still waiting for a connection
 - [ ] Wrong `gateway-redis` password in the healthcheck → container turns unhealthy
 

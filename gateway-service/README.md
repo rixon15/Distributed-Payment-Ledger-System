@@ -38,7 +38,6 @@ cache: a request that can move money always asks authorization-service.
 |---|---|
 | `GET /v1/balance?currency=USD` | the caller's account in that currency, 404 if there is none |
 | `GET /v1/balance` | `{"balances": [...]}`, every account of the caller including closed ones, 404 if there are none |
-
 | `POST /v1/transfers` | pays another user: `{"receiverId": "<uuid>", "amount": "10.50", "currency": "USD"}` |
 | `POST /v1/deposits`, `POST /v1/withdrawals` | moves money between the caller's bank and balance: `{"amount": "10.50", "currency": "USD"}` |
 | `GET /v1/payments/{id}` | one of the caller's own payments; anyone else's is a 404 |
@@ -77,6 +76,21 @@ Errors are RFC 9457 problem details:
 | 503 | Redis or an internal service is unavailable |
 | 504 | an internal service missed its deadline |
 
+### Circuit breakers
+
+Each internal service has its own circuit breaker (`gateway.circuit-breaker.*`). When half of the last 20 calls to a
+service failed, the gateway stops calling it for 10 seconds and answers 503 with a `Retry-After` header at once. Then
+it lets 3 calls through to decide whether to go back to normal.
+
+- Only `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL` and `UNKNOWN` count as failures. Refusals such as "not found" or
+  "limit reached" don't, or one client could cut off everyone else by sending bad requests.
+- A payment refused this way still says `payment_outcome_unknown`: this request was never sent, but it may repeat one
+  that was.
+- With authorization-service's breaker open, reads with a cached token keep working.
+- State changes are logged, and `resilience4j.circuitbreaker.*` metrics show the state of each breaker.
+
+The gateway never repeats a call by itself, since that would add load to a service that is already struggling.
+
 ## Adding a route
 
 `gateway.routes.<service>=<path prefixes>` maps paths to the service they are for, which is also the audience of the
@@ -106,6 +120,7 @@ What the called service checks is in the [auth-starter's threat model](../auth-s
 | Reads the gateway's Redis | client tokens are stored only as hashes | **partly**: cached internal JWTs are readable, and usable for up to 60s (plus 30s clock skew) by someone who can also reach a service's gRPC port |
 | Redis outage | requests get 503 | without it a replay can't be detected |
 | Redis loses recent writes in a crash | nothing | append-only file with the default one-second sync, so about a second of `jti`s may be replayable |
+| A slow or failing internal service ties up the gateway | deadlines, and a [circuit breaker](#circuit-breakers) per service | |
 | authorization-service outage | cached tokens work until they expire, the rest get 503 | |
 | Calls `ExchangeToken` from inside the network | **not yet stopped**, mTLS is planned | needs a fresh token and proof; authorization-service doesn't check for replay, so the pair yields a JWT for any audience while the proof is fresh |
 | Floods made-up tokens | **not yet stopped**, rate limits are planned | each one costs an exchange call and a database lookup |
