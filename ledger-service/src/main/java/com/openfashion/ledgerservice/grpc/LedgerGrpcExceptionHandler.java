@@ -3,7 +3,9 @@ package com.openfashion.ledgerservice.grpc;
 import com.openfashion.ledgerservice.core.exceptions.AccountNotFoundException;
 import io.grpc.Status;
 import io.grpc.StatusException;
+import io.grpc.StatusRuntimeException;
 import lombok.extern.slf4j.Slf4j;
+import org.example.grpcauth.exception.InsufficientScopeException;
 import org.jspecify.annotations.Nullable;
 import org.springframework.dao.NonTransientDataAccessResourceException;
 import org.springframework.dao.TransientDataAccessException;
@@ -18,8 +20,7 @@ import java.sql.SQLException;
 /**
  * Translates ledger failures into gRPC statuses. Causes are logged here and never sent to the caller.
  *
- * <p>Anything not listed returns {@code null}, which leaves it to the auth-starter's handler and Spring gRPC's
- * fallback.
+ * <p>Returning {@code null} leaves the status to the auth-starter's handler and Spring gRPC's fallback.
  */
 @Slf4j
 @Component
@@ -36,7 +37,13 @@ public class LedgerGrpcExceptionHandler implements GrpcExceptionHandler {
             case RedisSystemException e -> unavailable(e);
             case CannotCreateTransactionException e -> unavailable(e);
             case JpaSystemException e when isPostgresShutdown(e) -> unavailable(e);
-            default -> null;
+            // Deliberate refusals, which already carry a status or belong to the auth-starter's handler
+            case StatusException _, StatusRuntimeException _, InsufficientScopeException _ -> null;
+            default -> {
+                // Spring gRPC's fallback answers UNKNOWN and logs only at DEBUG, so the cause would be lost
+                log.error("Unexpected failure while serving a gRPC call", exception);
+                yield null;
+            }
         };
     }
 

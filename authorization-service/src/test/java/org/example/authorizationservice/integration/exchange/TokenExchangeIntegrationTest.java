@@ -17,6 +17,7 @@ import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import org.example.authorizationservice.grpc.AuthServiceGrpcImpl;
 import org.example.authorizationservice.integration.base.AbstractIntegrationTest;
+import org.example.authorizationservice.service.SigningKeyLifecycleService;
 import org.example.authorizationservice.support.DpopProofs;
 import org.example.authorizationservice.support.TestOAuthClient;
 import org.example.grpc.auth.AuthServiceGrpc;
@@ -35,6 +36,7 @@ import org.springframework.test.web.servlet.MockMvc;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -63,6 +65,9 @@ class TokenExchangeIntegrationTest extends AbstractIntegrationTest {
 
     @Autowired
     private AuthServiceGrpcImpl authService;
+
+    @Autowired
+    private SigningKeyLifecycleService signingKeyLifecycleService;
 
     private TestOAuthClient client;
     private ECKey dpopKey;
@@ -129,6 +134,27 @@ class TokenExchangeIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void keyRotationSignsWithTheNewKeyAndKeepsPublishingTheOldOne() throws Exception {
+        String opaqueToken = client.obtainAccessToken(USERNAME, dpopKey);
+        SignedJWT before = jwtFrom(exchange(opaqueToken, "ledger-service"));
+
+        signingKeyLifecycleService.rotateNow();
+
+        // The opaque token survives the rotation: only the key behind the internal JWTs changed
+        SignedJWT after = jwtFrom(exchange(opaqueToken, "ledger-service"));
+        JWKSet publishedKeys = publishedKeys();
+
+        assertThat(after.getHeader().getKeyID()).isNotEqualTo(before.getHeader().getKeyID());
+        for (SignedJWT jwt : List.of(before, after)) {
+            JWK publishedKey = publishedKeys.getKeyByKeyId(jwt.getHeader().getKeyID());
+
+            assertThat(publishedKey).isNotNull();
+            assertThat(jwt.verify(new RSASSAVerifier(publishedKey.toRSAKey()))).isTrue();
+        }
+        assertThat(publishedKeys.getKeys()).noneMatch(JWK::isPrivate);
+    }
+
+    @Test
     void revokedTokenIsRefused() throws Exception {
         String opaqueToken = client.obtainAccessToken(USERNAME, dpopKey);
         client.revoke(opaqueToken);
@@ -172,7 +198,11 @@ class TokenExchangeIntegrationTest extends AbstractIntegrationTest {
     }
 
     private static JWTClaimsSet claimsOf(TokenExchangeResponse response) throws Exception {
-        return SignedJWT.parse(response.getResolved().getAccessToken()).getJWTClaimsSet();
+        return jwtFrom(response).getJWTClaimsSet();
+    }
+
+    private static SignedJWT jwtFrom(TokenExchangeResponse response) throws Exception {
+        return SignedJWT.parse(response.getResolved().getAccessToken());
     }
 
     private JWKSet publishedKeys() throws Exception {

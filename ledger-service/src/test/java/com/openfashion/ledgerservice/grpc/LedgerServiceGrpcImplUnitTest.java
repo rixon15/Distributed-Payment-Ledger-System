@@ -25,6 +25,9 @@ import org.example.grpcauth.JwtTokenVerifier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.grpc.server.exception.GrpcExceptionHandlerInterceptor;
 import org.springframework.orm.jpa.JpaSystemException;
@@ -41,6 +44,7 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.mockito.Mockito.*;
 
 /** Real interceptors and stubs, in process. Token verification itself is the auth-starter's to test. */
+@ExtendWith(OutputCaptureExtension.class)
 class LedgerServiceGrpcImplUnitTest {
 
     private static final UUID USER_ID = UUID.randomUUID();
@@ -127,10 +131,24 @@ class LedgerServiceGrpcImplUnitTest {
     }
 
     @Test
-    void getBalance_doesNotReportAnSqlBugAsAnOutage() {
+    void getBalance_logsAnSqlBug_andDoesNotReportItAsAnOutage(CapturedOutput output) {
         when(balanceQueryService.getBalance(any(), any())).thenThrow(sqlFailure("42703"));
 
-        assertThat(failureOf(org.example.grpc.common.CurrencyType.USD).getCode()).isEqualTo(Status.Code.UNKNOWN);
+        Status status = failureOf(org.example.grpc.common.CurrencyType.USD);
+
+        assertThat(status.getCode()).isEqualTo(Status.Code.UNKNOWN);
+        assertThat(status.getDescription()).isNull();
+        assertThat(output).contains("Unexpected failure while serving a gRPC call", "JpaSystemException");
+    }
+
+    @Test
+    void getBalance_doesNotLogARefusalAsAnUnexpectedFailure(CapturedOutput output) {
+        when(balanceQueryService.getBalance(any(), any()))
+                .thenThrow(Status.PERMISSION_DENIED.asRuntimeException());
+
+        assertThat(failureOf(org.example.grpc.common.CurrencyType.USD).getCode())
+                .isEqualTo(Status.Code.PERMISSION_DENIED);
+        assertThat(output).doesNotContain("Unexpected failure");
     }
 
     @Test

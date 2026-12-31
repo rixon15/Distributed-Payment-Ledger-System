@@ -1,5 +1,6 @@
 package org.example.authorizationservice.core.config;
 
+import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import org.example.authorizationservice.service.SigningKeyLifecycleService;
@@ -26,7 +27,15 @@ public class AuthorizationServerCryptoConfig {
 
     @Bean
     public JwtEncoder jwtEncoder(JWKSource<SecurityContext> jwkSource) {
-        return new NimbusJwtEncoder(jwkSource);
+        NimbusJwtEncoder encoder = new NimbusJwtEncoder(jwkSource);
+        /* After a rotation the set also holds the previous key, still published so that its tokens verify, and the
+           encoder refuses to choose between two keys. Only the current one is kept with its private part. */
+        encoder.setJwkSelector(keys -> keys.stream()
+                .filter(JWK::isPrivate)
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("No private signing key available")));
+
+        return encoder;
     }
 
     @Bean

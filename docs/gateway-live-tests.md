@@ -37,7 +37,8 @@ restarts the two Redis containers). The rest are done by hand.
 - [ ] **auto** Unknown path → 404 without credentials
 - [ ] **auto** Call the ledger's gRPC port directly: no token, then a `payment-service` token → both `UNAUTHENTICATED`
 - [ ] **auto** Gateway Redis holds no readable client token in its keys
-- [ ] Rotate the signing key → new tokens work without restarting the ledger
+- [ ] Rotate the signing key → new tokens work without restarting the ledger (each side is covered by an automated test:
+      `TokenExchangeIntegrationTest` and the auth-starter's `JwksSourceIntegrationTest`)
 
 ## 3. Outages (stop one thing, check, start it, check recovery without restarts)
 
