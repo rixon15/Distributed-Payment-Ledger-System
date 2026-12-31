@@ -33,8 +33,9 @@ import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
-import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -87,7 +88,7 @@ class PhantomTokenFlowTest {
 
         JsonMapper jsonMapper = JsonMapper.builder().build();
         GatewayProperties properties = new GatewayProperties(BASE_URL, Map.of(
-                "ledger-service", List.of("/balance"), "payment-service", List.of("/transfers")));
+                "ledger-service", List.of("/v1/balance"), "payment-service", List.of("/v1/transfers")));
 
         PhantomTokenResolver resolver = new PhantomTokenResolver(
                 new TokenCacheService(redisTemplate, jsonMapper), new DpopProofValidator(),
@@ -107,9 +108,9 @@ class PhantomTokenFlowTest {
 
     @Test
     void sameOpaqueToken_getsSeparateInternalTokenPerService() throws Exception {
-        request("/balance").andExpect(status().isOk()).andExpect(content().string("jwt-for-ledger-service"));
-        request("/transfers").andExpect(status().isOk()).andExpect(content().string("jwt-for-payment-service"));
-        request("/balance").andExpect(content().string("jwt-for-ledger-service"));
+        request("/v1/balance").andExpect(status().isOk()).andExpect(content().string("jwt-for-ledger-service"));
+        request("/v1/transfers").andExpect(status().isOk()).andExpect(content().string("jwt-for-payment-service"));
+        request("/v1/balance").andExpect(content().string("jwt-for-ledger-service"));
 
         assertThat(exchanges).extracting(TokenExchangeRequest::getResource)
                 .containsExactly("ledger-service", "payment-service");
@@ -117,28 +118,41 @@ class PhantomTokenFlowTest {
 
     @Test
     void authServiceOutage_isInvisibleToCachedTokens_and503ForOthers() throws Exception {
-        request("/balance").andExpect(status().isOk());
+        request("/v1/balance").andExpect(status().isOk());
         authFailure.set(Status.UNAVAILABLE);
 
-        request("/balance").andExpect(status().isOk());
-        request("/transfers")
+        request("/v1/balance").andExpect(status().isOk());
+        request("/v1/transfers")
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(header().doesNotExist("WWW-Authenticate"));
+    }
+
+    @Test
+    void writesNeverUseACachedToken_soARevokedOneIsRefusedAtOnce() throws Exception {
+        request("/v1/transfers").andExpect(status().isOk()); // cached by a read
+
+        post("/v1/transfers").andExpect(status().isOk());
+        post("/v1/transfers").andExpect(status().isOk());
+        assertThat(exchanges).hasSize(3);
+
+        authFailure.set(Status.UNAVAILABLE);
+        request("/v1/transfers").andExpect(status().isOk());
+        post("/v1/transfers").andExpect(status().isServiceUnavailable());
     }
 
     @Test
     void resourceRejectedByAuthService_isGatewaysFault_notClients() throws Exception {
         authFailure.set(Status.INVALID_ARGUMENT);
 
-        request("/balance").andExpect(status().isBadGateway());
+        request("/v1/balance").andExpect(status().isBadGateway());
     }
 
     @Test
     void replayedProof_isRejected() throws Exception {
-        String proof = proofFor("/balance");
+        String proof = proofFor("/v1/balance");
 
-        request("/balance", "DPoP opaque-token", proof).andExpect(status().isOk());
-        request("/balance", "DPoP opaque-token", proof)
+        request("/v1/balance", "DPoP opaque-token", proof).andExpect(status().isOk());
+        request("/v1/balance", "DPoP opaque-token", proof)
                 .andExpect(status().isUnauthorized())
                 .andExpect(header().string("WWW-Authenticate",
                         "DPoP error=\"invalid_dpop_proof\", algs=\"ES256 PS256\""));
@@ -148,7 +162,7 @@ class PhantomTokenFlowTest {
     void redisOutage_failsClosed_withoutLoadingAuthService() throws Exception {
         when(redisTemplate.opsForValue()).thenThrow(new RedisConnectionFailureException("down"));
 
-        request("/balance").andExpect(status().isServiceUnavailable());
+        request("/v1/balance").andExpect(status().isServiceUnavailable());
 
         assertThat(exchanges).isEmpty();
     }
@@ -164,15 +178,15 @@ class PhantomTokenFlowTest {
 
     @Test
     void bearerScheme_isRejected_andDpopSchemeIsCaseInsensitive() throws Exception {
-        request("/balance", "Bearer opaque-token", proofFor("/balance"))
+        request("/v1/balance", "Bearer opaque-token", proofFor("/v1/balance"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(header().string("WWW-Authenticate", "DPoP algs=\"ES256 PS256\""));
-        request("/balance", "dpop opaque-token", proofFor("/balance")).andExpect(status().isOk());
+        request("/v1/balance", "dpop opaque-token", proofFor("/v1/balance")).andExpect(status().isOk());
     }
 
     @Test
     void responsesAreNotCacheable_andRedisNeverSeesTheOpaqueToken() throws Exception {
-        request("/balance").andExpect(header().string("Cache-Control", "no-store"));
+        request("/v1/balance").andExpect(header().string("Cache-Control", "no-store"));
 
         assertThat(redisEntries.keySet()).isNotEmpty().noneMatch(key -> key.contains("opaque-token"));
     }
@@ -185,8 +199,17 @@ class PhantomTokenFlowTest {
         return mockMvc.perform(get(path).header("Authorization", authorization).header("DPoP", proof));
     }
 
+    private ResultActions post(String path) throws Exception {
+        return mockMvc.perform(MockMvcRequestBuilders.post(path)
+                .header("Authorization", "DPoP opaque-token").header("DPoP", proofFor("POST", path)));
+    }
+
     private String proofFor(String path) throws Exception {
-        return DpopProofs.proof(clientKey, JWSAlgorithm.ES256, "GET", BASE_URL + path, Instant.now(), "opaque-token");
+        return proofFor("GET", path);
+    }
+
+    private String proofFor(String method, String path) throws Exception {
+        return DpopProofs.proof(clientKey, JWSAlgorithm.ES256, method, BASE_URL + path, Instant.now(), "opaque-token");
     }
 
     @SuppressWarnings("unchecked")
@@ -230,7 +253,7 @@ class PhantomTokenFlowTest {
     @RestController
     static class EchoTokenController {
 
-        @GetMapping({"/balance", "/transfers"})
+        @RequestMapping({"/v1/balance", "/v1/transfers"})
         String token() {
             return ResolvedTokenContext.get().accessToken();
         }

@@ -207,7 +207,7 @@ sequenceDiagram
 
 * Accepts DPoP-bound opaque tokens and exchanges them for short-lived internal JWTs
 * Calls the internal services over gRPC
-* Serves balances; payments are next
+* Serves balances, transfers, deposits and withdrawals
 
 Design, error mapping and threat model: [gateway-service/README.md](gateway-service/README.md)
 

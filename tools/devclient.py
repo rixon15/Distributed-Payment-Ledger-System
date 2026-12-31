@@ -2,9 +2,10 @@
 """Dev client for end-to-end testing: logs in the way a real app would and sends DPoP-signed requests to the gateway.
 
   tools/devclient.py seed                                  add the test users and accounts (safe to repeat)
-  tools/devclient.py request GET '/balance?currency=USD'   log in, send one request, print the answer
+  tools/devclient.py request GET '/v1/balance?currency=USD'   log in, send one request, print the answer
+  tools/devclient.py request POST /v1/transfers --body '{"receiverId": "2222...", "amount": "10.50", "currency": "USD"}'
   tools/devclient.py check                                 run the automated part of docs/gateway-live-tests.md
-  tools/devclient.py check --outages                       the same, then stop and restart each Redis container
+  tools/devclient.py check --outages                       the same, and pause Debezium and restart each Redis container
 
 Local use only: it holds test passwords and signs in as the seeded demo client. Needs Python 3.11+ and the
 'cryptography' package. It deliberately shares no code with the services, so it also proves that they accept a client
@@ -27,6 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
 
@@ -41,6 +43,7 @@ LEDGER_GRPC = os.environ.get("DEVCLIENT_LEDGER_GRPC", "localhost:9091")
 JWKS_PORT = int(os.environ.get("DEVCLIENT_JWKS_PORT", "8090"))
 POSTGRES_CONTAINER = os.environ.get("DEVCLIENT_POSTGRES_CONTAINER", "payment_postgres")
 LEDGER_REDIS_CONTAINER = os.environ.get("DEVCLIENT_LEDGER_REDIS_CONTAINER", "payment_redis")
+DEBEZIUM_CONTAINER = os.environ.get("DEVCLIENT_DEBEZIUM_CONTAINER", "payment_debezium")
 GATEWAY_REDIS_CONTAINER = os.environ.get("DEVCLIENT_GATEWAY_REDIS_CONTAINER", "gateway_redit")
 
 CLIENT_ID = "demo-client"
@@ -54,6 +57,7 @@ USERS = {
     "dev-carol": ("33333333-3333-3333-3333-333333333333", "dev-password"),
     "dev-dave": ("44444444-4444-4444-4444-444444444444", "dev-password"),  # has no accounts
 }
+BANK_DECLINES = "13.13"  # see MockBankController
 WORLD = "00000000-0000-0000-0000-000000000000"
 PENDING = "00000000-0000-0000-0000-000000000001"
 
@@ -126,8 +130,9 @@ class Response:
         return json.loads(self.body, parse_float=Decimal)
 
 
-def send(method, url, headers=None, form=None, opener=None):
-    data = urllib.parse.urlencode(form).encode() if form is not None else None
+def send(method, url, headers=None, form=None, opener=None, data=None):
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode()
     request = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     opener = opener or urllib.request.build_opener(NoRedirect)
     try:
@@ -237,10 +242,18 @@ class Session:
     def __init__(self, token, key):
         self.token, self.key = token, key
 
-    def request(self, method, path, proof=None, scheme="DPoP"):
+    def request(self, method, path, proof=None, scheme="DPoP", body=None, key=None):
         url = GATEWAY + path
-        return send(method, url, {"Authorization": f"{scheme} {self.token}",
-                                  "DPoP": proof or self.key.proof(method, url, self.token)})
+        headers = {"Authorization": f"{scheme} {self.token}", "DPoP": proof or self.key.proof(method, url, self.token)}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        return send(method, url, headers, data=body.encode() if body is not None else None)
+
+    def pay(self, path, amount, receiver=None, key=None):
+        fields = {"amount": amount, "currency": "USD"} | ({"receiverId": receiver} if receiver else {})
+        return self.request("POST", path, body=json.dumps(fields), key=key or str(uuid.uuid4()))
 
 
 # --- Internal gRPC, to test what the services refuse when the gateway is bypassed -------------------------------------
@@ -306,7 +319,7 @@ def grpc_call(address, method, message=b"", token=None):
 
 def internal_token(session, audience):
     request = (proto_string(1, session.token) + proto_string(3, audience)
-               + proto_string(2, session.key.proof("GET", GATEWAY + "/balance", session.token)))
+               + proto_string(2, session.key.proof("GET", GATEWAY + "/v1/balance", session.token)))
     status, answer = grpc_call(AUTH_GRPC, "org.example.gateway.auth.AuthService/ExchangeToken", request)
     resolved = read_field(answer, 1) if status == 0 else None
     if not resolved:
@@ -375,8 +388,13 @@ def seed(_):
 def request(args):
     if not args.path.startswith("/"):
         raise SystemExit("The path must start with '/'")
-    response = Client().login(args.user).request(args.method.upper(), args.path)
+    key = args.key or (str(uuid.uuid4()) if args.body is not None else None)
+    if key:
+        print(f"Idempotency-Key: {key}")
+    response = Client().login(args.user).request(args.method.upper(), args.path, body=args.body, key=key)
     print(f"HTTP {response.status}")
+    if location := response.headers.get("Location"):
+        print(f"Location: {location}")
     if challenge := response.headers.get("WWW-Authenticate"):
         print(f"WWW-Authenticate: {challenge}")
     try:
@@ -424,7 +442,7 @@ def check(args):
     checks = Checks()
     client = Client()
     alice, bob, carol, dave = (client.login(name) for name in USERS)
-    balance = "/balance?currency=USD"
+    balance = "/v1/balance?currency=USD"
 
     # Revoked first, so that its 60 seconds pass while the other checks run
     revoked = client.login("demo-user")
@@ -438,12 +456,12 @@ def check(args):
         if "USD" not in stored:
             raise SystemExit(f"{name} has no USD account. Run 'seed' first.")
         one, every = returned_accounts(session.request("GET", balance)), returned_accounts(
-            session.request("GET", "/balance"))
+            session.request("GET", "/v1/balance"))
         checks.that(f"{name}: USD balance and status ({stored['USD'][1]})", one == {"USD": stored["USD"]}, one)
         checks.that(f"{name}: all {len(stored)} accounts listed", every == stored, every)
-    checks.status("no account in that currency: 404", alice.request("GET", "/balance?currency=RON"), 404)
-    checks.status("unknown currency: 400", alice.request("GET", "/balance?currency=XYZ"), 400)
-    checks.status("user without accounts: 404", dave.request("GET", "/balance"), 404)
+    checks.status("no account in that currency: 404", alice.request("GET", "/v1/balance?currency=RON"), 404)
+    checks.status("unknown currency: 400", alice.request("GET", "/v1/balance?currency=XYZ"), 400)
+    checks.status("user without accounts: 404", dave.request("GET", "/v1/balance"), 404)
 
     checks.section("2. Authentication")
     url = GATEWAY + balance
@@ -453,7 +471,7 @@ def check(args):
     proof = alice.key.proof("GET", url, alice.token)
     checks.status("fresh proof: 200", alice.request("GET", balance, proof), 200)
     checks.refused("same proof again", alice.request("GET", balance, proof))
-    checks.refused("same proof, other query", alice.request("GET", "/balance?currency=EUR", proof))
+    checks.refused("same proof, other query", alice.request("GET", "/v1/balance?currency=EUR", proof))
     for name, bad in (("proof signed by another key", DpopKey().proof("GET", url, alice.token)),
                       ("proof for another URL", alice.key.proof("GET", GATEWAY + "/other", alice.token)),
                       ("proof for another method", alice.key.proof("POST", url, alice.token)),
@@ -475,12 +493,19 @@ def check(args):
     checks.that("gateway Redis: no readable token in any key",
                 not any(s.token in key for key in keys for s in (alice, bob, carol, dave)), "a key contains a token")
 
+    payment_checks(checks, alice, bob)
+
     if args.outages:
         checks.section("3. Outages")
+        ledger_out_of_reach(checks, alice)
         for name, container in (("gateway Redis", GATEWAY_REDIS_CONTAINER), ("ledger Redis", LEDGER_REDIS_CONTAINER)):
             outage(checks, name, container, client.login("demo-user"))
 
     checks.section("Revocation (waits for up to 65 seconds)")
+    thief = client.login("demo-user")
+    checks.status("cached for reads", thief.request("GET", balance), 200)
+    client.revoke(thief)
+    checks.refused("payment refused at once after revoking", thief.pay("/v1/deposits", "1"))
     checks.status("token works before it is revoked", before_revoking, 200)
     while (last := revoked.request("GET", balance)).status != 401 and time.monotonic() - revoked_at < 65:
         time.sleep(1)
@@ -491,8 +516,113 @@ def check(args):
     return checks.failed > 0
 
 
+def usd(session):
+    return Decimal(expect(session.request("GET", "/v1/balance?currency=USD"), 200, "Balance").json()["amount"])
+
+
+def finish(session, response, timeout=20):
+    """Follows a payment until it has ended. Returns (status, failure reason)."""
+    if response.status not in (201, 202):
+        return f"HTTP {response.status} {response.body[:200]}", None
+    payment, started = response.json(), time.monotonic()
+    while payment["status"] == "PENDING" and time.monotonic() - started < timeout:
+        time.sleep(0.5)
+        payment = expect(session.request("GET", response.headers["Location"]), 200, "Payment lookup").json()
+    return payment["status"], payment.get("failureReason")
+
+
+def eventually(condition, timeout=10):
+    started = time.monotonic()
+    while not (ok := condition()) and time.monotonic() - started < timeout:
+        time.sleep(0.5)
+    return ok
+
+
+def total_money():
+    return psql("ledger_db", "SELECT currency, sum(balance) FROM accounts GROUP BY currency ORDER BY currency;")
+
+
+def payment_checks(checks, alice, bob):
+    checks.section("4. Money movement (between the test users)")
+    money_before = total_money()
+    alice_id, bob_id = USERS["demo-user"][0], USERS["dev-bob"][0]
+    done = ("COMPLETED", None)
+    a, b = usd(alice), usd(bob)
+
+    result = finish(alice, alice.pay("/v1/deposits", "10.00"))
+    checks.that("deposit completes and arrives", (result, usd(alice)) == (done, a + 10), (result, usd(alice), a))
+    result = finish(alice, alice.pay("/v1/withdrawals", "4.00"))
+    checks.that("withdrawal completes and leaves", (result, usd(alice)) == (done, a + 6), (result, usd(alice), a))
+
+    key = str(uuid.uuid4())
+    first = alice.pay("/v1/transfers", "2.5", bob_id, key)
+    result, again = finish(alice, first), alice.pay("/v1/transfers", "2.50", bob_id, key)
+    seen = (result, usd(alice), usd(bob))
+    checks.that("transfer moves the exact amount", seen == (done, a + Decimal("3.5"), b + Decimal("2.5")), seen)
+    checks.that("same key again: same payment, paid once",
+                again.status == 201 and again.json()["id"] == first.json()["id"] and usd(bob) == b + Decimal("2.5"),
+                f"HTTP {again.status} {again.body[:200]}")
+    checks.status("same key, other amount: 422", alice.pay("/v1/transfers", "3", bob_id, key), 422)
+    result = finish(bob, bob.pay("/v1/transfers", "2.5", alice_id, key))
+    checks.that("the same key used by someone else is a separate payment", result == done, result)
+
+    a = usd(alice)
+    result = finish(alice, alice.pay("/v1/withdrawals", BANK_DECLINES))
+    checks.that("withdrawal the bank refuses: money given back", result == ("FAILED", "DECLINED_BY_BANK")
+                and eventually(lambda: usd(alice) == a), (result, usd(alice), a))
+
+    # From the poorer of the two, because the mock risk engine refuses anything above 10,000 before the ledger sees it
+    payer, payer_id, payee, payee_id = min(
+        (alice, alice_id, bob, bob_id), (bob, bob_id, alice, alice_id), key=lambda p: usd(p[0]))
+    balance, no_funds = usd(payer), ("FAILED", "INSUFFICIENT_FUNDS")
+    result = finish(payer, payer.pay("/v1/transfers", str(balance + 1), payee_id))
+    checks.that("more than the balance: refused, balance untouched", (result, usd(payer)) == (no_funds, balance),
+                (result, usd(payer), balance))
+
+    amount = str(balance / 2 + 1)
+    with ThreadPoolExecutor(2) as pool:
+        results = sorted(pool.map(lambda _: finish(payer, payer.pay("/v1/transfers", amount, payee_id)), range(2)))
+    checks.that("two at once that together exceed the balance: only one is paid",
+                (results, usd(payer)) == ([done, no_funds], balance - Decimal(amount)), (results, usd(payer), balance))
+    if done in results:
+        finish(payee, payee.pay("/v1/transfers", amount, payer_id))
+
+    checks.status("someone else's payment: 404, even for its receiver",
+                  bob.request("GET", f"/v1/payments/{first.json()['id']}"), 404)
+    checks.status("transfer to oneself: 400", alice.pay("/v1/transfers", "1", alice_id), 400)
+    checks.status("amount as a number: 400", alice.request(
+        "POST", "/v1/deposits", body='{"amount": 10, "currency": "USD"}', key=str(uuid.uuid4())), 400)
+
+    checks.section("6. Books (once the ledger has written everything to Postgres)")
+    for name, session in (("demo-user", alice), ("dev-bob", bob)):
+        shown = returned_accounts(session.request("GET", "/v1/balance"))
+        checks.that(f"{name}: Postgres agrees with the balances shown", eventually(
+            lambda: stored_accounts(name) == shown), (shown, stored_accounts(name)))
+    checks.that("no money appeared or vanished", eventually(lambda: total_money() == money_before),
+                f"{money_before!r} before, {total_money()!r} now")
+    unbalanced = psql("ledger_db", """
+        SELECT t.reference_id FROM transactions t JOIN postings p ON p.transaction_id = t.id
+        GROUP BY t.id HAVING sum(CASE p.direction WHEN 'DEBIT' THEN p.amount ELSE -p.amount END) <> 0;""").split()
+    checks.that("every transaction's debits equal its credits", not unbalanced, unbalanced)
+
+
+def ledger_out_of_reach(checks, session):
+    """Pauses Debezium, so a payment doesn't get to the ledger. For the caller that looks like a stopped ledger."""
+    subprocess.run(["docker", "pause", DEBEZIUM_CONTAINER], check=True, capture_output=True)
+    try:
+        started = time.monotonic()
+        response = session.pay("/v1/transfers", "1", USERS["dev-bob"][0])
+        took = time.monotonic() - started
+        checks.that("ledger out of reach: 202 after about 2s", response.status == 202 and 1.8 < took < 4,
+                    f"HTTP {response.status} after {took:.1f}s")
+    finally:
+        subprocess.run(["docker", "unpause", DEBEZIUM_CONTAINER], check=True, capture_output=True)
+    result = finish(session, response, timeout=60)
+    checks.that("ledger back: the payment completes by itself", result == ("COMPLETED", None), result)
+
+
 def outage(checks, name, container, session):
-    path = "/balance?currency=USD"
+    path = "/v1/balance?currency=USD"
     checks.status(f"{name} up: 200", session.request("GET", path), 200)
     subprocess.run(["docker", "stop", container], check=True, capture_output=True)
     try:
@@ -519,10 +649,12 @@ def main():
     one.add_argument("method")
     one.add_argument("path")
     one.add_argument("--user", choices=USERS, default="demo-user")
+    one.add_argument("--body", help="JSON to send")
+    one.add_argument("--key", help="Idempotency-Key, by default a new one for every request with a body")
     one.set_defaults(run=request)
 
     every = commands.add_parser("check", help="run the live checks")
-    every.add_argument("--outages", action="store_true", help="also stop and restart each Redis container")
+    every.add_argument("--outages", action="store_true", help="also pause Debezium and restart each Redis container")
     every.set_defaults(run=check)
 
     args = parser.parse_args()

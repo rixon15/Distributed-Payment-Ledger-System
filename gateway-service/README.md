@@ -14,7 +14,7 @@ sequenceDiagram
     participant R as Redis
     participant A as authorization-service
     participant L as ledger-service
-    C->>G: GET /balance (Authorization: DPoP token, DPoP: proof)
+    C->>G: GET /v1/balance (Authorization: DPoP token, DPoP: proof)
     G->>G: path to audience, 404 if unmapped
     G->>R: internal token for (audience, sha256(token))?
     opt not cached
@@ -29,19 +29,47 @@ sequenceDiagram
     G-->>C: 200
 ```
 
-The proof is verified and its `jti` recorded on every request, whether or not the token was cached.
+The proof is verified and its `jti` recorded on every request, whether or not the token was cached. Only reads use the
+cache: a request that can move money always asks authorization-service.
 
 ## API
 
 | Request | Answer |
 |---|---|
-| `GET /balance?currency=USD` | the caller's account in that currency, 404 if there is none |
-| `GET /balance` | `{"balances": [...]}`, every account of the caller including closed ones, 404 if there are none |
+| `GET /v1/balance?currency=USD` | the caller's account in that currency, 404 if there is none |
+| `GET /v1/balance` | `{"balances": [...]}`, every account of the caller including closed ones, 404 if there are none |
 
-The user is always taken from the verified token, never from the request. Errors are RFC 9457 problem details:
+| `POST /v1/transfers` | pays another user: `{"receiverId": "<uuid>", "amount": "10.50", "currency": "USD"}` |
+| `POST /v1/deposits`, `POST /v1/withdrawals` | moves money between the caller's bank and balance: `{"amount": "10.50", "currency": "USD"}` |
+| `GET /v1/payments/{id}` | one of the caller's own payments; anyone else's is a 404 |
+
+The user is always taken from the verified token, never from the request.
+
+### Payments
+
+Every `POST` needs an `Idempotency-Key` header: a new random value for each payment the user wants to make, and the
+same one whenever that request is repeated.
+
+| Answer | Meaning |
+|---|---|
+| 201 | the payment has ended. `status` says how: `COMPLETED`, or `FAILED` with a `failureReason` |
+| 202 | still `PENDING` after 2 seconds; poll the `Location` header |
+| 422 `idempotency_key_reused` | the key belongs to a different request |
+| 503, 504 or 500 with `payment_outcome_unknown` | **the payment may exist.** Repeat the request with the same key: it returns the payment or creates it. A new key could pay twice |
+
+A failed payment is not an HTTP error: the request was handled, and the payment exists and can be looked up. The
+client doesn't choose the wait, since every waiting request holds resources here and in payment-service.
+
+Request bodies are read strictly: unknown fields, repeated fields and amounts sent as numbers are refused. Many JSON
+libraries read numbers as floating point, which can't hold every amount exactly.
+
+### Errors
+
+Errors are RFC 9457 problem details:
 
 | Status | Meaning |
 |---|---|
+| 400 | invalid request; `errors` lists every wrong field |
 | 401 | the token or proof was refused; `WWW-Authenticate: DPoP` names which |
 | 404 | unknown path, or nothing found |
 | 502 | an internal service gave an unexpected answer, including a refused internal token (not the client's fault, so never 401) |
@@ -59,7 +87,7 @@ exchanged token. A mistake here can't open a hole:
 
 ## Threat model
 
-Covers the read path. What the called service checks is in the [auth-starter's threat model](../auth-starter/README.md#threat-model).
+What the called service checks is in the [auth-starter's threat model](../auth-starter/README.md#threat-model).
 
 | Attacker / failure | Stopped by | Notes |
 |---|---|---|
@@ -68,8 +96,11 @@ Covers the read path. What the called service checks is in the [auth-starter's t
 | Uses a captured proof for another request | `htm`, `htu` and `ath` checks | the query string isn't signed (RFC 9449 excludes it from `htu`), so the replay check is what protects it |
 | Spoofs the `Host` header to make a proof match | `htu` is compared with the configured `gateway.public-base-url` | |
 | Picks a weak signature algorithm | allowlist: PS256 and ES256 | as FAPI 2.0 requires |
-| Uses a revoked token | internal token lifetime | **up to 60s late**, see [Revocation](#revocation) |
-| Asks for another user's balance | no request field names a user | |
+| Uses a revoked token | a new exchange for every payment, internal token lifetime for reads | reads **up to 60s late**, see [Revocation](#revocation) |
+| Asks for another user's balance, or pays with their money | no request field names the caller | |
+| Probes for other users' payments | same 404 as for a missing one | payment-service logs the attempt |
+| Hides a second amount in a request | strict JSON | |
+| Changes a payment inside a compromised gateway | **not yet stopped**, client-signed payments are planned | |
 | Reads the gateway's Redis | client tokens are stored only as hashes | **partly**: cached internal JWTs are readable, and usable for up to 60s (plus 30s clock skew) by someone who can also reach a service's gRPC port |
 | Redis outage | requests get 503 | without it a replay can't be detected |
 | Redis loses recent writes in a crash | nothing | append-only file with the default one-second sync, so about a second of `jti`s may be replayable |
@@ -82,12 +113,15 @@ Covers the read path. What the called service checks is in the [auth-starter's t
 Revoking a token, or disabling its user, stops new exchanges at once. An internal token already issued keeps working
 until it expires, at most 60 seconds later. That is accepted for reads: closing the gap means asking
 authorization-service on every request, which gives up the cache and makes every request depend on it. A shorter
-`internal-token.ttl` in authorization-service narrows the gap at the cost of more exchanges. Whether money movement can
-accept the same window is decided with the write path.
+`internal-token.ttl` in authorization-service narrows the gap at the cost of more exchanges.
+
+Payments don't accept that window. They never use the cache, so a revoked token is refused at once. The price is that
+no payment can be made while authorization-service is down.
 
 ## Running
 
-Needs `gateway-redis` from the root `docker-compose.yaml`, authorization-service (`:9090`) and ledger-service (`:9091`).
+Needs `gateway-redis` from the root `docker-compose.yaml`, authorization-service (`:9090`), ledger-service (`:9091`) and
+payment-service (`:9093`).
 Settings come from the root `.env`, like in the other services:
 
 ```bash
@@ -105,7 +139,7 @@ Every request needs a login and a signed proof, which `tools/devclient.py` takes
 
 ```bash
 tools/devclient.py seed
-tools/devclient.py request GET '/balance?currency=USD'
+tools/devclient.py request GET '/v1/balance?currency=USD'
 ```
 
 Tests need Docker: `./mvnw -pl gateway-service -am verify`. Checks against the real services are listed in
