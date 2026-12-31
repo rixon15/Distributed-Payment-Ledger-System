@@ -9,8 +9,11 @@ import org.springframework.dao.NonTransientDataAccessResourceException;
 import org.springframework.dao.TransientDataAccessException;
 import org.springframework.data.redis.RedisSystemException;
 import org.springframework.grpc.server.exception.GrpcExceptionHandler;
+import org.springframework.orm.jpa.JpaSystemException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.CannotCreateTransactionException;
+
+import java.sql.SQLException;
 
 /**
  * Translates ledger failures into gRPC statuses. Causes are logged here and never sent to the caller.
@@ -32,8 +35,20 @@ public class LedgerGrpcExceptionHandler implements GrpcExceptionHandler {
             case TransientDataAccessException e -> unavailable(e);
             case RedisSystemException e -> unavailable(e);
             case CannotCreateTransactionException e -> unavailable(e);
+            case JpaSystemException e when isPostgresShutdown(e) -> unavailable(e);
             default -> null;
         };
+    }
+
+    /**
+     * SQLSTATE 57P01 to 57P03: Postgres is stopping, crashed or not accepting connections yet. Hibernate has no
+     * category for them, so they arrive as the same generic exception as a genuine SQL bug, which must not be
+     * reported as an outage.
+     */
+    private static boolean isPostgresShutdown(JpaSystemException exception) {
+        return exception.getRootCause() instanceof SQLException e
+                && e.getSQLState() != null
+                && e.getSQLState().startsWith("57P0");
     }
 
     private static StatusException unavailable(Exception cause) {

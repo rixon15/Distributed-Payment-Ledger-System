@@ -15,6 +15,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.MetadataUtils;
+import jakarta.persistence.PersistenceException;
 import org.example.grpc.ledger.Balance;
 import org.example.grpc.ledger.GetBalanceRequest;
 import org.example.grpc.ledger.LedgerServiceGrpc;
@@ -26,8 +27,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.grpc.server.exception.GrpcExceptionHandlerInterceptor;
+import org.springframework.orm.jpa.JpaSystemException;
 
 import java.math.BigDecimal;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.Set;
 import java.util.UUID;
@@ -117,11 +120,29 @@ class LedgerServiceGrpcImplUnitTest {
     }
 
     @Test
+    void getBalance_isUnavailable_whenPostgresShutsDownMidQuery() {
+        when(balanceQueryService.getBalance(any(), any())).thenThrow(sqlFailure("57P01"));
+
+        assertThat(failureOf(org.example.grpc.common.CurrencyType.USD).getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    }
+
+    @Test
+    void getBalance_doesNotReportAnSqlBugAsAnOutage() {
+        when(balanceQueryService.getBalance(any(), any())).thenThrow(sqlFailure("42703"));
+
+        assertThat(failureOf(org.example.grpc.common.CurrencyType.USD).getCode()).isEqualTo(Status.Code.UNKNOWN);
+    }
+
+    @Test
     void getBalance_isInvalidArgument_whenCurrencyMissing() {
         Status status = failureOf(org.example.grpc.common.CurrencyType.CURRENCY_TYPE_UNSPECIFIED);
 
         assertThat(status.getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
         verifyNoInteractions(balanceQueryService);
+    }
+
+    private static JpaSystemException sqlFailure(String sqlState) {
+        return new JpaSystemException(new PersistenceException(new SQLException("failed", sqlState)));
     }
 
     private Balance getBalance(org.example.grpc.common.CurrencyType currency) {

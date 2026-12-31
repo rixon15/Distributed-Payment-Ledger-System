@@ -88,10 +88,9 @@ accept the same window is decided with the write path.
 ## Running
 
 Needs `gateway-redis` from the root `docker-compose.yaml`, authorization-service (`:9090`) and ledger-service (`:9091`).
-The gateway doesn't read `.env` itself, so export the variables first:
+Settings come from the root `.env`, like in the other services:
 
 ```bash
-set -a; source .env; set +a
 ./mvnw -pl gateway-service -am install -DskipTests
 ./mvnw -pl gateway-service spring-boot:run
 ```
@@ -102,5 +101,12 @@ set -a; source .env; set +a
 | `GATEWAY_REDIS_HOST_PORT` | `6380` | |
 | `GATEWAY_PUBLIC_BASE_URL` | `http://localhost:8080` | the URL clients use, and so what their proofs must be signed for |
 
+Every request needs a login and a signed proof, which `tools/devclient.py` takes care of:
+
+```bash
+tools/devclient.py seed
+tools/devclient.py request GET '/balance?currency=USD'
+```
+
 Tests need Docker: `./mvnw -pl gateway-service -am verify`. Checks against the real services are listed in
-[docs/gateway-live-tests.md](../docs/gateway-live-tests.md).
+[docs/gateway-live-tests.md](../docs/gateway-live-tests.md), and `tools/devclient.py check` runs most of them.

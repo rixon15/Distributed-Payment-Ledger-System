@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""Dev client for end-to-end testing: logs in the way a real app would and sends DPoP-signed requests to the gateway.
+
+  tools/devclient.py seed                                  add the test users and accounts (safe to repeat)
+  tools/devclient.py request GET '/balance?currency=USD'   log in, send one request, print the answer
+  tools/devclient.py check                                 run the automated part of docs/gateway-live-tests.md
+  tools/devclient.py check --outages                       the same, then stop and restart each Redis container
+
+Local use only: it holds test passwords and signs in as the seeded demo client. Needs Python 3.11+ and the
+'cryptography' package. It deliberately shares no code with the services, so it also proves that they accept a client
+that was not built on their own library.
+"""
+import argparse
+import base64
+import hashlib
+import html.parser
+import http.cookiejar
+import http.server
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from decimal import Decimal
+from pathlib import Path
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+GATEWAY = os.environ.get("DEVCLIENT_GATEWAY", "http://localhost:8080")
+AUTH = os.environ.get("DEVCLIENT_AUTH", "http://localhost:8082")
+AUTH_GRPC = os.environ.get("DEVCLIENT_AUTH_GRPC", "localhost:9090")
+LEDGER_GRPC = os.environ.get("DEVCLIENT_LEDGER_GRPC", "localhost:9091")
+JWKS_PORT = int(os.environ.get("DEVCLIENT_JWKS_PORT", "8090"))
+POSTGRES_CONTAINER = os.environ.get("DEVCLIENT_POSTGRES_CONTAINER", "payment_postgres")
+LEDGER_REDIS_CONTAINER = os.environ.get("DEVCLIENT_LEDGER_REDIS_CONTAINER", "payment_redis")
+GATEWAY_REDIS_CONTAINER = os.environ.get("DEVCLIENT_GATEWAY_REDIS_CONTAINER", "gateway_redit")
+
+CLIENT_ID = "demo-client"
+REDIRECT_URI = "http://127.0.0.1:8082/login/oauth2/code/demo-client"
+ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+
+# username -> (user id, password). demo-user comes from authorization-service's own migration.
+USERS = {
+    "demo-user": ("11111111-1111-1111-1111-111111111111", "demo-password"),
+    "dev-bob": ("22222222-2222-2222-2222-222222222222", "dev-password"),
+    "dev-carol": ("33333333-3333-3333-3333-333333333333", "dev-password"),
+    "dev-dave": ("44444444-4444-4444-4444-444444444444", "dev-password"),  # has no accounts
+}
+WORLD = "00000000-0000-0000-0000-000000000000"
+PENDING = "00000000-0000-0000-0000-000000000001"
+
+# user id, name, type, currency, opening balance, status
+ACCOUNTS = [
+    (USERS["demo-user"][0], "Alice_Account", "ASSET", "USD", "1000.0000", "ACTIVE"),
+    (USERS["demo-user"][0], "Alice_EUR", "ASSET", "EUR", "250.5000", "ACTIVE"),
+    (USERS["dev-bob"][0], "Bob_Account", "ASSET", "USD", "600.0000", "ACTIVE"),
+    # Not USD: a ledger that has already moved USD caches WORLD_LIQUIDITY's balance in Redis, which seeding can't adjust
+    (USERS["dev-carol"][0], "Carol_Frozen", "ASSET", "EUR", "75.2500", "FROZEN"),
+    (USERS["dev-carol"][0], "Carol_Closed", "ASSET", "USD", "0.0000", "CLOSED"),
+    (PENDING, "PENDING_WITHDRAWAL", "LIABILITY", "USD", "0.0000", "ACTIVE"),
+    (PENDING, "PENDING_WITHDRAWAL", "LIABILITY", "EUR", "0.0000", "ACTIVE"),
+    (WORLD, "WORLD_LIQUIDITY", "EQUITY", "USD", "0.0000", "ACTIVE"),
+    (WORLD, "WORLD_LIQUIDITY", "EQUITY", "EUR", "0.0000", "ACTIVE"),
+]
+
+
+# --- JOSE -----------------------------------------------------------------------------------------------------------
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def b64_int(value, size):
+    return b64(value.to_bytes(size, "big"))
+
+
+def sha256_b64(text):
+    return b64(hashlib.sha256(text.encode("ascii")).digest())
+
+
+def sign_jwt(header, claims, signer):
+    signing_input = f"{b64(json.dumps(header).encode())}.{b64(json.dumps(claims).encode())}"
+    return f"{signing_input}.{b64(signer(signing_input.encode()))}"
+
+
+class DpopKey:
+    """The app's own key pair. The access token is bound to it, and every request is signed with it."""
+
+    def __init__(self):
+        self.private = ec.generate_private_key(ec.SECP256R1())
+        numbers = self.private.public_key().public_numbers()
+        self.jwk = {"kty": "EC", "crv": "P-256", "x": b64_int(numbers.x, 32), "y": b64_int(numbers.y, 32)}
+
+    def _sign(self, data):
+        r, s = decode_dss_signature(self.private.sign(data, ec.ECDSA(hashes.SHA256())))
+        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+    def proof(self, method, url, access_token=None, age=0):
+        claims = {"jti": str(uuid.uuid4()), "iat": int(time.time()) - age, "htm": method, "htu": url.split("?")[0]}
+        if access_token:
+            claims["ath"] = sha256_b64(access_token)
+        return sign_jwt({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.jwk}, claims, self._sign)
+
+
+# --- HTTP -----------------------------------------------------------------------------------------------------------
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class Response:
+    def __init__(self, status, headers, body):
+        self.status, self.headers, self.body = status, headers, body
+
+    def json(self):
+        # Amounts are strings on the wire; Decimal keeps any stray number exact
+        return json.loads(self.body, parse_float=Decimal)
+
+
+def send(method, url, headers=None, form=None, opener=None):
+    data = urllib.parse.urlencode(form).encode() if form is not None else None
+    request = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    opener = opener or urllib.request.build_opener(NoRedirect)
+    try:
+        with opener.open(request, timeout=10) as r:
+            return Response(r.status, r.headers, r.read().decode())
+    except urllib.error.HTTPError as e:
+        return Response(e.code, e.headers, e.read().decode())
+
+
+def expect(response, status, step):
+    if response.status != status:
+        raise SystemExit(f"{step} failed: HTTP {response.status} {response.headers.get('Location', '')} {response.body}")
+    return response
+
+
+# --- Login ----------------------------------------------------------------------------------------------------------
+
+class HiddenFields(html.parser.HTMLParser):
+    def __init__(self, page):
+        super().__init__()
+        self.fields = {}
+        self.feed(page)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "input" and attrs.get("type") == "hidden":
+            self.fields[attrs["name"]] = attrs.get("value", "")
+
+
+class Client:
+    """The registered OAuth client: publishes its public key and proves its identity with private_key_jwt."""
+
+    def __init__(self):
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.kid = str(uuid.uuid4())
+        numbers = self.key.public_key().public_numbers()
+        jwks = json.dumps({"keys": [{"kty": "RSA", "use": "sig", "alg": "PS256", "kid": self.kid,
+                                     "n": b64_int(numbers.n, 256), "e": b64_int(numbers.e, 3)}]}).encode()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(jwks)))
+                self.end_headers()
+                self.wfile.write(jwks)
+
+            def log_message(self, *args):
+                pass
+
+        try:
+            server = http.server.ThreadingHTTPServer(("localhost", JWKS_PORT), Handler)
+        except OSError as e:
+            raise SystemExit(f"Cannot serve the client's keys on port {JWKS_PORT}: {e}")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        metadata = expect(send("GET", f"{AUTH}/.well-known/oauth-authorization-server"), 200, "Reading metadata").json()
+        self.issuer = metadata["issuer"]
+
+    def _authenticated(self, form, endpoint):
+        now = int(time.time())
+        claims = {"iss": CLIENT_ID, "sub": CLIENT_ID, "aud": self.issuer + endpoint, "iat": now, "exp": now + 60,
+                  "jti": str(uuid.uuid4())}
+        assertion = sign_jwt({"alg": "PS256", "kid": self.kid}, claims, lambda data: self.key.sign(
+            data, padding.PSS(padding.MGF1(hashes.SHA256()), hashes.SHA256.digest_size), hashes.SHA256()))
+        return {**form, "client_id": CLIENT_ID, "client_assertion_type": ASSERTION_TYPE, "client_assertion": assertion}
+
+    def login(self, username):
+        """PAR -> login form -> authorization code -> DPoP-bound access token."""
+        key, verifier, state = DpopKey(), secrets.token_urlsafe(48), secrets.token_urlsafe(16)
+        opener = urllib.request.build_opener(
+            NoRedirect, urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+        pushed = expect(send("POST", f"{AUTH}/oauth2/par", form=self._authenticated({
+            "response_type": "code", "redirect_uri": REDIRECT_URI, "scope": "profile", "state": state,
+            "code_challenge": sha256_b64(verifier), "code_challenge_method": "S256"}, "/oauth2/par")), 201, "PAR").json()
+
+        authorize = f"{AUTH}/oauth2/authorize?" + urllib.parse.urlencode(
+            {"client_id": CLIENT_ID, "request_uri": pushed["request_uri"]})
+        page = {"Accept": "text/html"}
+        expect(send("GET", authorize, page, opener=opener), 302, "Authorize")
+        form = HiddenFields(expect(send("GET", f"{AUTH}/login", page, opener=opener), 200, "Login page").body).fields
+        logged_in = expect(send("POST", f"{AUTH}/login", page, opener=opener, form={
+            **form, "username": username, "password": USERS[username][1]}), 302, "Login")
+        if "error" in logged_in.headers["Location"]:
+            raise SystemExit(f"Login refused for {username}. Did you run 'seed'?")
+
+        resumed = urllib.parse.urljoin(AUTH, logged_in.headers["Location"])
+        redirect = expect(send("GET", resumed, page, opener=opener), 303, "Authorization code")
+        answer = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(redirect.headers["Location"]).query))
+        if "code" not in answer or answer.get("state") != state or answer.get("iss") != self.issuer:
+            raise SystemExit(f"Unexpected authorization response: {sorted(answer)} {answer.get('error', '')}")
+
+        token = expect(send("POST", f"{AUTH}/oauth2/token",
+                            {"DPoP": key.proof("POST", f"{self.issuer}/oauth2/token")},
+                            self._authenticated({"grant_type": "authorization_code", "code": answer["code"],
+                                                 "redirect_uri": REDIRECT_URI, "code_verifier": verifier},
+                                                "/oauth2/token")), 200, "Token").json()
+        return Session(token["access_token"], key)
+
+    def revoke(self, session):
+        expect(send("POST", f"{AUTH}/oauth2/revoke", form=self._authenticated(
+            {"token": session.token, "token_type_hint": "access_token"}, "/oauth2/revoke")), 200, "Revoke")
+
+
+class Session:
+    def __init__(self, token, key):
+        self.token, self.key = token, key
+
+    def request(self, method, path, proof=None, scheme="DPoP"):
+        url = GATEWAY + path
+        return send(method, url, {"Authorization": f"{scheme} {self.token}",
+                                  "DPoP": proof or self.key.proof(method, url, self.token)})
+
+
+# --- Internal gRPC, to test what the services refuse when the gateway is bypassed -------------------------------------
+
+def varint(n):
+    out = bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    return bytes(out + bytes([n]))
+
+
+def proto_string(field, value):
+    data = value.encode()
+    return bytes([field << 3 | 2]) + varint(len(data)) + data
+
+
+def read_field(message, wanted):
+    """Returns a length-delimited field of a protobuf message, or None."""
+    pos = 0
+
+    def number():
+        nonlocal pos
+        value = shift = 0
+        while True:
+            byte = message[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            shift += 7
+            if byte < 128:
+                return value
+
+    while pos < len(message):
+        tag = number()
+        size_or_value = number()
+        if tag & 7 == 2:
+            if tag >> 3 == wanted:
+                return message[pos:pos + size_or_value]
+            pos += size_or_value
+    return None
+
+
+def grpc_call(address, method, message=b"", token=None):
+    """Returns (grpc-status, response message). curl speaks HTTP/2, which the standard library doesn't."""
+    config = f'header = "authorization: Bearer {token}"\n' if token else ""
+    body = b"\0" + len(message).to_bytes(4, "big") + message
+    read_end, write_end = os.pipe()
+    os.write(write_end, config.encode())  # not on the command line, where any local process could read the token
+    os.close(write_end)
+    try:
+        done = subprocess.run(
+            ["curl", "-sS", "--http2-prior-knowledge", "--max-time", "5", "-D", "/dev/stderr", "-K",
+             f"/dev/fd/{read_end}", "-H", "content-type: application/grpc", "-H", "te: trailers", "--data-binary", "@-",
+             f"http://{address}/{method}"], input=body, capture_output=True, pass_fds=[read_end])
+    finally:
+        os.close(read_end)
+    status = [line.split(":", 1)[1].strip() for line in done.stderr.decode().splitlines()
+              if line.lower().startswith("grpc-status:")]
+    if not status:
+        raise RuntimeError(f"No gRPC answer from {address}: {done.stderr.decode().strip()}")
+    return int(status[-1]), done.stdout[5:]
+
+
+def internal_token(session, audience):
+    request = (proto_string(1, session.token) + proto_string(3, audience)
+               + proto_string(2, session.key.proof("GET", GATEWAY + "/balance", session.token)))
+    status, answer = grpc_call(AUTH_GRPC, "org.example.gateway.auth.AuthService/ExchangeToken", request)
+    resolved = read_field(answer, 1) if status == 0 else None
+    if not resolved:
+        raise RuntimeError(f"ExchangeToken for {audience} gave no token (gRPC status {status})")
+    return read_field(resolved, 1).decode()
+
+
+# --- Containers -----------------------------------------------------------------------------------------------------
+
+def psql(database, sql):
+    done = subprocess.run(
+        ["docker", "exec", "-i", POSTGRES_CONTAINER, "sh", "-c",
+         f'psql -U "$POSTGRES_USER" -d {database} -v ON_ERROR_STOP=1 -qAt'], input=sql, capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit(f"psql failed on {database}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def gateway_redis_password():
+    if "GATEWAY_REDIS_PASSWORD" in os.environ:
+        return os.environ["GATEWAY_REDIS_PASSWORD"]
+    for line in (Path(__file__).parent.parent / ".env").read_text().splitlines():
+        if line.startswith("GATEWAY_REDIS_PASSWORD="):
+            return line.split("=", 1)[1].strip().strip("'\"")
+    raise SystemExit("GATEWAY_REDIS_PASSWORD is neither exported nor in .env")
+
+
+def gateway_redis_keys():
+    done = subprocess.run(["docker", "exec", "-e", "REDISCLI_AUTH", GATEWAY_REDIS_CONTAINER, "redis-cli", "--scan"],
+                          env={**os.environ, "REDISCLI_AUTH": gateway_redis_password()}, capture_output=True, text=True)
+    if done.returncode or "NOAUTH" in done.stdout:
+        raise RuntimeError(f"Cannot list the gateway's Redis keys: {done.stderr or done.stdout}")
+    return done.stdout.split()
+
+
+# --- Commands -------------------------------------------------------------------------------------------------------
+
+def seed(_):
+    users = ",\n".join(f"('{uid}', '{name}', '{{noop}}{password}', true, true, true, true, now(), now())"
+                       for name, (uid, password) in USERS.items() if name != "demo-user")
+    added_users = psql("auth_db", f"""
+        INSERT INTO users (id, username, password_hash, enabled, account_non_locked, account_non_expired,
+                           credentials_non_expired, created_at, updated_at)
+        VALUES {users} ON CONFLICT DO NOTHING RETURNING username;""").split()
+
+    accounts = ",\n".join(f"(gen_random_uuid(), '{uid}', '{name}', '{kind}', '{currency}', {balance}, '{status}', "
+                          "now(), now())" for uid, name, kind, currency, balance, status in ACCOUNTS)
+    # Opening balances come out of WORLD_LIQUIDITY, so every currency still adds up to zero. Two statements, because
+    # an UPDATE can't see rows inserted by the statement it is part of.
+    added_accounts = psql("ledger_db", f"""
+        BEGIN;
+        CREATE TEMP TABLE added (name text, currency text, balance numeric) ON COMMIT DROP;
+        WITH new AS (
+            INSERT INTO accounts (id, user_id, name, type, currency, balance, status, created_at, updated_at)
+            VALUES {accounts} ON CONFLICT (user_id, currency) DO NOTHING RETURNING name, currency, balance)
+        INSERT INTO added SELECT * FROM new;
+        UPDATE accounts w SET balance = w.balance - a.total, version = w.version + 1
+        FROM (SELECT currency, sum(balance) total FROM added GROUP BY currency) a
+        WHERE w.user_id = '{WORLD}' AND w.currency = a.currency AND a.total <> 0;
+        SELECT name || '/' || currency FROM added;
+        COMMIT;""").split()
+    print("Users added:   ", ", ".join(added_users) or "none, all present")
+    print("Accounts added:", ", ".join(added_accounts) or "none, all present")
+
+
+def request(args):
+    if not args.path.startswith("/"):
+        raise SystemExit("The path must start with '/'")
+    response = Client().login(args.user).request(args.method.upper(), args.path)
+    print(f"HTTP {response.status}")
+    if challenge := response.headers.get("WWW-Authenticate"):
+        print(f"WWW-Authenticate: {challenge}")
+    try:
+        print(json.dumps(response.json(), indent=2, default=str))
+    except ValueError:
+        print(response.body)
+    return response.status >= 400
+
+
+class Checks:
+    def __init__(self):
+        self.failed = self.passed = 0
+
+    def section(self, title):
+        print(f"\n{title}")
+
+    def that(self, name, ok, seen=""):
+        self.passed += bool(ok)
+        self.failed += not ok
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}" + ("" if ok else f"   got: {seen}"))
+
+    def status(self, name, response, status):
+        self.that(name, response.status == status, f"HTTP {response.status} {response.body[:200]}")
+
+    def refused(self, name, response):
+        challenge = response.headers.get("WWW-Authenticate") or ""
+        self.that(name, response.status == 401 and challenge.startswith("DPoP"),
+                  f"HTTP {response.status}, WWW-Authenticate: {challenge or 'missing'}")
+
+
+def stored_accounts(username):
+    rows = psql("ledger_db", "SELECT currency, balance, status FROM accounts "
+                             f"WHERE user_id = '{USERS[username][0]}';").splitlines()
+    return {c: (Decimal(balance), status) for c, balance, status in (row.split("|") for row in rows)}
+
+
+def returned_accounts(response):
+    if response.status != 200:
+        return f"HTTP {response.status} {response.body[:200]}"
+    body = response.json()
+    return {b["currency"]: (Decimal(b["amount"]), b["status"]) for b in body.get("balances", [body])}
+
+
+def check(args):
+    checks = Checks()
+    client = Client()
+    alice, bob, carol, dave = (client.login(name) for name in USERS)
+    balance = "/balance?currency=USD"
+
+    # Revoked first, so that its 60 seconds pass while the other checks run
+    revoked = client.login("demo-user")
+    before_revoking = revoked.request("GET", balance)
+    client.revoke(revoked)
+    revoked_at = time.monotonic()
+
+    checks.section("1. Read path (expected values come from Postgres, so run this while no payments are in flight)")
+    for name, session in (("demo-user", alice), ("dev-bob", bob), ("dev-carol", carol)):
+        stored = stored_accounts(name)
+        if "USD" not in stored:
+            raise SystemExit(f"{name} has no USD account. Run 'seed' first.")
+        one, every = returned_accounts(session.request("GET", balance)), returned_accounts(
+            session.request("GET", "/balance"))
+        checks.that(f"{name}: USD balance and status ({stored['USD'][1]})", one == {"USD": stored["USD"]}, one)
+        checks.that(f"{name}: all {len(stored)} accounts listed", every == stored, every)
+    checks.status("no account in that currency: 404", alice.request("GET", "/balance?currency=RON"), 404)
+    checks.status("unknown currency: 400", alice.request("GET", "/balance?currency=XYZ"), 400)
+    checks.status("user without accounts: 404", dave.request("GET", "/balance"), 404)
+
+    checks.section("2. Authentication")
+    url = GATEWAY + balance
+    checks.refused("no credentials", send("GET", url))
+    checks.refused("Bearer instead of DPoP", alice.request("GET", balance, scheme="Bearer"))
+    checks.refused("made-up token", Session(secrets.token_urlsafe(96), DpopKey()).request("GET", balance))
+    proof = alice.key.proof("GET", url, alice.token)
+    checks.status("fresh proof: 200", alice.request("GET", balance, proof), 200)
+    checks.refused("same proof again", alice.request("GET", balance, proof))
+    checks.refused("same proof, other query", alice.request("GET", "/balance?currency=EUR", proof))
+    for name, bad in (("proof signed by another key", DpopKey().proof("GET", url, alice.token)),
+                      ("proof for another URL", alice.key.proof("GET", GATEWAY + "/other", alice.token)),
+                      ("proof for another method", alice.key.proof("POST", url, alice.token)),
+                      ("proof for another token", alice.key.proof("GET", url, bob.token)),
+                      ("proof 90 seconds old", alice.key.proof("GET", url, alice.token, age=90))):
+        checks.refused(name, alice.request("GET", balance, bad))
+    checks.status("unknown path: 404 without credentials", send("GET", GATEWAY + "/nothing-here"), 404)
+
+    list_balances = "org.example.gateway.ledger.LedgerService/ListBalances"
+    for name, token, status in (("ledger token: OK", internal_token(alice, "ledger-service"), 0),
+                                ("no token: UNAUTHENTICATED", None, 16),
+                                ("payment-service token: UNAUTHENTICATED", internal_token(alice, "payment-service"), 16)):
+        got, _ = grpc_call(LEDGER_GRPC, list_balances, token=token)
+        checks.that(f"ledger called directly, {name}", got == status, f"gRPC status {got}")
+
+    keys = gateway_redis_keys()
+    checks.that("gateway Redis: token cached under its hash",
+                f"phantom-token:ledger-service:{sha256_b64(alice.token)}" in keys, f"{len(keys)} keys, none matching")
+    checks.that("gateway Redis: no readable token in any key",
+                not any(s.token in key for key in keys for s in (alice, bob, carol, dave)), "a key contains a token")
+
+    if args.outages:
+        checks.section("3. Outages")
+        for name, container in (("gateway Redis", GATEWAY_REDIS_CONTAINER), ("ledger Redis", LEDGER_REDIS_CONTAINER)):
+            outage(checks, name, container, client.login("demo-user"))
+
+    checks.section("Revocation (waits for up to 65 seconds)")
+    checks.status("token works before it is revoked", before_revoking, 200)
+    while (last := revoked.request("GET", balance)).status != 401 and time.monotonic() - revoked_at < 65:
+        time.sleep(1)
+    checks.refused(f"revoked token refused, {time.monotonic() - revoked_at:.0f}s after revoking", last)
+
+    print(f"\n{checks.passed} passed, {checks.failed} failed. Not covered: see the unmarked items in "
+          "docs/gateway-live-tests.md")
+    return checks.failed > 0
+
+
+def outage(checks, name, container, session):
+    path = "/balance?currency=USD"
+    checks.status(f"{name} up: 200", session.request("GET", path), 200)
+    subprocess.run(["docker", "stop", container], check=True, capture_output=True)
+    try:
+        started = time.monotonic()
+        response = session.request("GET", path)
+        took = time.monotonic() - started
+        checks.that(f"{name} down: 503 within 2s", response.status == 503 and took < 2,
+                    f"HTTP {response.status} after {took:.1f}s")
+    finally:
+        subprocess.run(["docker", "start", container], check=True, capture_output=True)
+    started = time.monotonic()
+    while (response := session.request("GET", path)).status != 200 and time.monotonic() - started < 30:
+        time.sleep(0.5)
+    checks.status(f"{name} back: 200 without restarting a service", response, 200)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(required=True, metavar="command")
+
+    commands.add_parser("seed", help="add the test users and accounts").set_defaults(run=seed)
+
+    one = commands.add_parser("request", help="log in and send one request")
+    one.add_argument("method")
+    one.add_argument("path")
+    one.add_argument("--user", choices=USERS, default="demo-user")
+    one.set_defaults(run=request)
+
+    every = commands.add_parser("check", help="run the live checks")
+    every.add_argument("--outages", action="store_true", help="also stop and restart each Redis container")
+    every.set_defaults(run=check)
+
+    args = parser.parse_args()
+    try:
+        sys.exit(bool(args.run(args)))
+    except urllib.error.URLError as e:
+        sys.exit(f"Cannot reach a service: {e.reason}. Are gateway-service and authorization-service running?")
+
+
+if __name__ == "__main__":
+    main()

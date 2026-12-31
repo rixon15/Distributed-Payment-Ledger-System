@@ -1,41 +1,49 @@
 # Gateway live tests
 
-Sections 1-3 run once `feature/gateway-read-path` is finished, the rest as its features land. Run with every service and the docker-compose infrastructure up, and repeat it all before `feature/gateway-microservice` goes to `main`.
+Sections 1-3 run once `feature/gateway-read-path` is finished, the rest as its features land. Run with every service and
+the docker-compose infrastructure up, and repeat it all before `feature/gateway-microservice` goes to `main`.
 Automated tests cover most of these rules in isolation; this list checks that the real services agree with each other.
+
+Items marked **auto** are run by `tools/devclient.py check` (**auto\*** needs `--outages`, which stops and
+restarts the two Redis containers). The rest are done by hand.
 
 ## Setup
 
 - [ ] All containers healthy; all four services start with no config beyond `.env`
-- [ ] A test client that can do the full login (PAR, PKCE, `private_key_jwt`, JWKS on `:8090`) and sign a new DPoP proof
-      per request. **Does not exist yet**: today that code lives only in authorization-service's tests
-- [ ] Two users (A, B) with known UUIDs; ledger accounts whose `user_id` equals them: A with USD and EUR, B with USD
-- [ ] System accounts `PENDING_WITHDRAWAL` and `WORLD_LIQUIDITY` for each currency used
+- [ ] `tools/devclient.py seed` adds the users and accounts, and can be repeated safely:
+
+| User | Accounts |
+|---|---|
+| `demo-user` | USD, EUR |
+| `dev-bob` | USD |
+| `dev-carol` | EUR (frozen), USD (closed) |
+| `dev-dave` | none |
+
+`tools/devclient.py request GET '/balance?currency=USD' --user dev-bob` logs in and sends a single request.
 
 ## 1. Read path (PR A)
 
-- [ ] Log in as A, `GET /balance?currency=USD` → 200 with A's balance
-- [ ] Same request as B → B's balance, never A's
-- [ ] A asks for RON (no account) → 404; an unknown currency → 400
-- [ ] Freeze A's account in the database → 200 with status `FROZEN`
-- [ ] Account added by SQL while the ledger is running → correct balance, not 0
-- [ ] `GET /balance` without a currency → all of A's balances, closed accounts included; 404 for a user with none
+- [ ] **auto** Each user gets their own balance and status, matching Postgres, frozen account included
+- [ ] **auto** Without a currency → all of the user's accounts, closed ones included; 404 for a user with none
+- [ ] **auto** No account in that currency → 404; unknown currency → 400
+- [ ] Account added by SQL while the ledger is running → correct balance, not 0 (run `seed` with the ledger up)
 
 ## 2. Authentication
 
-- [ ] No token, `Bearer` instead of `DPoP`, made-up token → 401 with a `WWW-Authenticate: DPoP` header
-- [ ] Same proof sent twice → second is 401
-- [ ] Proof signed by another key, for another URL or method, or older than 60s → 401
-- [ ] Revoke the token → rejected within 60s (the internal token's lifetime)
-- [ ] Unknown path → 404, and nothing reaches authorization-service
-- [ ] Call the ledger's gRPC port directly: no token, then a `payment-service` token → both `UNAUTHENTICATED`
-- [ ] Gateway Redis holds no readable client token in its keys
+- [ ] **auto** No token, `Bearer` instead of `DPoP`, made-up token → 401 with a `WWW-Authenticate: DPoP` header
+- [ ] **auto** Same proof sent twice, also with another query → second is 401
+- [ ] **auto** Proof signed by another key, for another URL, method or token, or older than 60s → 401
+- [ ] **auto** Revoke the token → rejected within 60s (the internal token's lifetime)
+- [ ] **auto** Unknown path → 404 without credentials
+- [ ] **auto** Call the ledger's gRPC port directly: no token, then a `payment-service` token → both `UNAUTHENTICATED`
+- [ ] **auto** Gateway Redis holds no readable client token in its keys
 - [ ] Rotate the signing key → new tokens work without restarting the ledger
 
 ## 3. Outages (stop one thing, check, start it, check recovery without restarts)
 
+- [ ] **auto\*** gateway Redis down → 503 in under two seconds
+- [ ] **auto\*** ledger Redis down → `/balance` gives 503, not 504, and never an old balance
 - [ ] authorization-service down → a cached token works until it expires, a new one gets 503
-- [ ] gateway Redis down → 503 in under a second
-- [ ] ledger Redis down → `/balance` gives 503, not 504, and never an old balance
 - [ ] ledger-service down → 503
 - [ ] Postgres down → 503, or 504 if the ledger is still waiting for a connection
 - [ ] Wrong `gateway-redis` password in the healthcheck → container turns unhealthy

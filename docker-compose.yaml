@@ -61,9 +61,9 @@ services:
       - "${LOCALSTACK_HOST_PORT}:4566"
     environment:
       SERVICES: kms
-      PERSISTENCE: 1
     volumes:
       - localstack_data:/var/lib/localstack
+      - ./infrastructure/localstack/create-kms-key.sh:/etc/localstack/init/ready.d/create-kms-key.sh:ro
     networks:
       - payment-network
     healthcheck:
