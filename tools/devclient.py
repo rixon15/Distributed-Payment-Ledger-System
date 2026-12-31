@@ -587,6 +587,7 @@ def payment_checks(checks, alice, bob):
     if done in results:
         finish(payee, payee.pay("/v1/transfers", amount, payer_id))
 
+    checks.status("more than the velocity limit: 429", alice.pay("/v1/transfers", "2000000", bob_id), 429)
     checks.status("someone else's payment: 404, even for its receiver",
                   bob.request("GET", f"/v1/payments/{first.json()['id']}"), 404)
     checks.status("transfer to oneself: 400", alice.pay("/v1/transfers", "1", alice_id), 400)

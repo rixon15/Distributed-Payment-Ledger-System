@@ -163,6 +163,17 @@ class PaymentControllerIntegrationTest {
     }
 
     @Test
+    void reachedLimit_is429_withTheReason() throws Exception {
+        PAYMENTS.answer = observer -> observer.onError(Status.RESOURCE_EXHAUSTED
+                .withDescription("Too many payments in a short time. Try again later.").asRuntimeException());
+
+        submit("/v1/transfers", TRANSFER)
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.code").value("payment_limit_reached"))
+                .andExpect(jsonPath("$.detail").value("Too many payments in a short time. Try again later."));
+    }
+
+    @Test
     void refusalByPaymentService_isDefinite() throws Exception {
         PAYMENTS.answer = observer -> observer.onError(Status.INVALID_ARGUMENT
                 .withDescription("You cannot transfer money to your own account.").asRuntimeException());

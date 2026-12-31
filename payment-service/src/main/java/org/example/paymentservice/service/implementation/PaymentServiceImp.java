@@ -1,11 +1,13 @@
 package org.example.paymentservice.service.implementation;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
 import org.example.paymentservice.core.exception.InvalidTransferException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
+import org.example.paymentservice.core.exception.VelocityLimitExceededException;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.*;
 import org.example.paymentservice.repository.OutboxRepository;
@@ -13,6 +15,7 @@ import org.example.paymentservice.repository.PaymentRepository;
 import org.example.paymentservice.service.PaymentService;
 import org.example.paymentservice.service.RequestFingerprint;
 import org.example.paymentservice.service.strategy.PaymentStrategy;
+import org.example.paymentservice.service.velocity.VelocityLimiter;
 import org.example.paymentservice.simulator.riskengine.dto.RiskRequest;
 import org.example.paymentservice.simulator.riskengine.dto.RiskResponse;
 import org.example.paymentservice.simulator.riskengine.dto.RiskStatus;
@@ -50,6 +53,8 @@ public class PaymentServiceImp implements PaymentService {
     private final TransactionTemplate tx;
     private final OutboxRepository outboxRepository;
     private final ObjectMapper objectMapper;
+    private final VelocityLimiter velocityLimiter;
+    private final MeterRegistry meterRegistry;
 
     private final Map<PaymentType, PaymentStrategy> strategyMap = new EnumMap<>(PaymentType.class);
 
@@ -108,7 +113,17 @@ public class PaymentServiceImp implements PaymentService {
         Payment payment;
 
         try {
-            payment = tx.execute(_ -> paymentRepository.saveAndFlush(newPayment(senderId, request, fingerprint)));
+            Creation creation = tx.execute(_ -> create(senderId, request, fingerprint));
+
+            if (!creation.isNew()) {
+                return repeated(creation.payment(), fingerprint);
+            }
+            payment = creation.payment();
+        } catch (VelocityLimitExceededException e) {
+            log.warn("SECURITY: refused {} of {} {} by user {}, limit {} reached", request.type(), request.amount(),
+                    request.currency(), senderId, e.getLimit());
+            meterRegistry.counter("payments.velocity.refused", "limit", e.getLimit().name()).increment();
+            throw e;
         } catch (DataIntegrityViolationException e) {
             if (!isIdempotencyConstraintViolation(e)) {
                 throw e;
@@ -147,6 +162,27 @@ public class PaymentServiceImp implements PaymentService {
         }
 
         return payment;
+    }
+
+    private record Creation(Payment payment, boolean isNew) {
+    }
+
+    private Creation create(UUID senderId, PaymentRequest request, String fingerprint) {
+        if (velocityLimiter.appliesTo(request.type())) {
+            velocityLimiter.lock(senderId);
+
+            // While we waited for the lock, an identical request may have been saved. That one must be returned, and
+            // not be counted against this one.
+            Optional<Payment> existing =
+                    paymentRepository.findByUserIdAndIdempotencyKey(senderId, request.idempotencyKey());
+            if (existing.isPresent()) {
+                return new Creation(existing.get(), false);
+            }
+
+            velocityLimiter.check(senderId, request);
+        }
+
+        return new Creation(paymentRepository.saveAndFlush(newPayment(senderId, request, fingerprint)), true);
     }
 
     private static Payment newPayment(UUID senderId, PaymentRequest request, String fingerprint) {

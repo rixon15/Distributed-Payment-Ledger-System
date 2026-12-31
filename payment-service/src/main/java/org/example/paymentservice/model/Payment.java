@@ -26,6 +26,7 @@ import java.util.UUID;
 @Entity
 @Table(name = "payments", indexes = {
         @Index(name = "idx_payment_status", columnList = "status"),
+        @Index(name = "idx_payments_user_id_created_at", columnList = "user_id, created_at"),
         @Index(name = "uc_payments_user_id_idempotency_key", columnList = "user_id, idempotency_key", unique = true)
 })
 @Data

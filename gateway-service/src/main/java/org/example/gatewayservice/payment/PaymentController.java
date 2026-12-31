@@ -121,8 +121,11 @@ public class PaymentController {
         return switch (e.getStatus().getCode()) {
             case FAILED_PRECONDITION -> problem(HttpStatus.UNPROCESSABLE_CONTENT, "idempotency_key_reused",
                     "This Idempotency-Key was already used for a different request.", e);
+            // payment-service words these for the user
+            case RESOURCE_EXHAUSTED -> problem(HttpStatus.TOO_MANY_REQUESTS, "payment_limit_reached",
+                    e.getStatus().getDescription(), e);
             // Refused before anything was saved: the usual translation is right
-            case INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, RESOURCE_EXHAUSTED, UNIMPLEMENTED -> e;
+            case INVALID_ARGUMENT, UNAUTHENTICATED, PERMISSION_DENIED, UNIMPLEMENTED -> e;
             default -> outcomeUnknown(e);
         };
     }

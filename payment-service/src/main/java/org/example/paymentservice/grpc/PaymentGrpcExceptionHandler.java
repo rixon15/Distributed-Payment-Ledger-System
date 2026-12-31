@@ -8,6 +8,7 @@ import org.example.grpcauth.exception.InsufficientScopeException;
 import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
 import org.example.paymentservice.core.exception.InvalidTransferException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
+import org.example.paymentservice.core.exception.VelocityLimitExceededException;
 import org.jspecify.annotations.Nullable;
 import org.springframework.dao.NonTransientDataAccessResourceException;
 import org.springframework.dao.TransientDataAccessException;
@@ -34,6 +35,8 @@ public class PaymentGrpcExceptionHandler implements GrpcExceptionHandler {
             case IdempotencyKeyReusedException e ->
                     Status.FAILED_PRECONDITION.withDescription(e.getMessage()).asException();
             case InvalidTransferException e -> Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asException();
+            case VelocityLimitExceededException e ->
+                    Status.RESOURCE_EXHAUSTED.withDescription(e.getMessage()).asException();
             // Postgres unreachable or too slow
             case NonTransientDataAccessResourceException e -> unavailable(e);
             case TransientDataAccessException e -> unavailable(e);

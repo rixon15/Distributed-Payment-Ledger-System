@@ -25,6 +25,7 @@ import org.example.grpc.common.Money;
 import org.example.grpc.payment.*;
 import org.example.paymentservice.integration.base.AbstractIntegrationTest;
 import org.example.paymentservice.model.PaymentType;
+import org.example.paymentservice.support.ExternalServices;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -83,7 +84,7 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
 
     @RegisterExtension
     static WireMockExtension wireMock = WireMockExtension.newInstance()
-            .options(wireMockConfig().port(8081))
+            .options(wireMockConfig().port(ExternalServices.PORT))
             .build();
 
     private final UUID caller = UUID.randomUUID();

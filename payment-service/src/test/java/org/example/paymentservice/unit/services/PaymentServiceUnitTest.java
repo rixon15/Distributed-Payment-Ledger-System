@@ -1,8 +1,11 @@
 package org.example.paymentservice.unit.services;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
 import org.example.paymentservice.core.exception.InvalidTransferException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
+import org.example.paymentservice.core.exception.VelocityLimitExceededException;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.CurrencyType;
 import org.example.paymentservice.model.OutboxEvent;
@@ -14,6 +17,8 @@ import org.example.paymentservice.repository.PaymentRepository;
 import org.example.paymentservice.service.RequestFingerprint;
 import org.example.paymentservice.service.implementation.PaymentServiceImp;
 import org.example.paymentservice.service.strategy.PaymentStrategy;
+import org.example.paymentservice.service.velocity.VelocityLimit;
+import org.example.paymentservice.service.velocity.VelocityLimiter;
 import org.example.paymentservice.simulator.riskengine.dto.RiskRequest;
 import org.example.paymentservice.simulator.riskengine.dto.RiskResponse;
 import org.example.paymentservice.simulator.riskengine.dto.RiskStatus;
@@ -82,6 +87,11 @@ class PaymentServiceUnitTest {
     @Mock
     private RestClient.ResponseSpec responseSpec;
 
+    @Mock
+    private VelocityLimiter velocityLimiter;
+
+    private final MeterRegistry meterRegistry = new SimpleMeterRegistry();
+
     private PaymentServiceImp paymentService;
 
     @BeforeEach
@@ -92,7 +102,9 @@ class PaymentServiceUnitTest {
                 restClient,
                 tx,
                 outboxRepository,
-                objectMapper
+                objectMapper,
+                velocityLimiter,
+                meterRegistry
         );
 
         ReflectionTestUtils.setField(paymentService, "riskEngineUrl", "http://risk-engine");
@@ -106,7 +118,9 @@ class PaymentServiceUnitTest {
                 restClient,
                 tx,
                 outboxRepository,
-                objectMapper
+                objectMapper,
+                velocityLimiter,
+                meterRegistry
         );
 
         ReflectionTestUtils.setField(service, "riskEngineUrl", "http://risk-engine");
@@ -195,6 +209,47 @@ class PaymentServiceUnitTest {
                 .isInstanceOf(IdempotencyKeyReusedException.class);
 
         verifyNoInteractions(restClient);
+    }
+
+    @Test
+    void processPayment_shouldReturnTheWinnersPaymentAfterWaitingForTheLock_withoutCheckingLimits() {
+        stubTransactions();
+        stubStrategySupportMatrix();
+        paymentService.initStrategies();
+
+        UUID senderId = UUID.randomUUID();
+        PaymentRequest request = transferRequest("raced-key", UUID.randomUUID());
+        Payment winner = existingPayment(senderId, request);
+        when(velocityLimiter.appliesTo(PaymentType.TRANSFER)).thenReturn(true);
+        when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "raced-key"))
+                .thenReturn(Optional.empty(), Optional.of(winner));
+
+        assertThat(paymentService.processPayment(senderId, request)).isSameAs(winner);
+
+        verify(velocityLimiter).lock(senderId);
+        verify(velocityLimiter, never()).check(any(), any());
+        verify(paymentRepository, never()).saveAndFlush(any());
+        verifyNoInteractions(restClient);
+    }
+
+    @Test
+    void processPayment_shouldSaveNothingAndCountTheRefusalWhenALimitIsReached() {
+        stubTransactions();
+        stubStrategySupportMatrix();
+        paymentService.initStrategies();
+
+        UUID senderId = UUID.randomUUID();
+        PaymentRequest request = transferRequest("one-too-many", UUID.randomUUID());
+        when(velocityLimiter.appliesTo(PaymentType.TRANSFER)).thenReturn(true);
+        doThrow(new VelocityLimitExceededException(VelocityLimit.PAYMENT_COUNT))
+                .when(velocityLimiter).check(senderId, request);
+
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, request))
+                .isInstanceOf(VelocityLimitExceededException.class);
+
+        verify(paymentRepository, never()).saveAndFlush(any());
+        verifyNoInteractions(restClient);
+        assertThat(meterRegistry.counter("payments.velocity.refused", "limit", "PAYMENT_COUNT").count()).isEqualTo(1);
     }
 
     @Test
@@ -539,7 +594,9 @@ class PaymentServiceUnitTest {
                 restClient,
                 tx,
                 outboxRepository,
-                objectMapper
+                objectMapper,
+                velocityLimiter,
+                meterRegistry
         );
 
         ReflectionTestUtils.setField(service, "riskEngineUrl", "http://risk-engine");

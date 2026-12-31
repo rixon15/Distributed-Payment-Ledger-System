@@ -9,6 +9,7 @@ import "google/protobuf/timestamp.proto";
 import "common.proto";
 
 // The paying user is always the subject of the verified token, never a field of a request.
+// RESOURCE_EXHAUSTED means the user has reached a limit. Nothing was saved, and the description may be shown to them.
 service PaymentService {
   rpc SubmitTransfer(SubmitTransferRequest) returns (SubmitPaymentResponse);
   rpc SubmitDeposit(SubmitDepositRequest) returns (SubmitPaymentResponse);

@@ -166,6 +166,7 @@ sequenceDiagram
 * Handles:
     * request validation
     * idempotency
+    * velocity limits
     * external integrations
 * Produces **reliable outbox events**
 
@@ -174,6 +175,22 @@ sequenceDiagram
 * Spring Boot
 * gRPC server, internal JWT per call
 * Kafka
+
+### Velocity Limits
+
+They limit what someone can do with a stolen session. Every window is rolling, and all values are properties
+(`app.velocity.*`).
+
+| Limit                                  |       Default        |
+|----------------------------------------|:--------------------:|
+| Transfers and withdrawals per user     | 10 within 10 minutes |
+| Total per user and currency            | 5,000 within 24 hours |
+| Total to a receiver, until 24 hours after a first transfer to them that completed | 1,000 |
+
+* A payment over a limit is refused, not held, and the account isn't locked: nobody could unlock it yet
+* Limits are checked under a lock per user, so sending many payments at once doesn't get around them
+* Repeating a request with its idempotency key doesn't count again; deposits don't count at all
+* Every refusal is logged with `SECURITY:` and counted in the metric `payments.velocity.refused`
 
 ### Data Model
 

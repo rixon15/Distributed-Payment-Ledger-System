@@ -13,6 +13,7 @@ import org.example.paymentservice.model.PaymentType;
 import org.example.paymentservice.service.PaymentService;
 import org.example.paymentservice.repository.OutboxRepository;
 import org.example.paymentservice.repository.PaymentRepository;
+import org.example.paymentservice.support.ExternalServices;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -87,11 +88,13 @@ class KafkaChaosTest {
 
     @RegisterExtension
     static WireMockExtension wireMock = WireMockExtension.newInstance()
-            .options(wireMockConfig().port(8081))
+            .options(wireMockConfig().port(ExternalServices.PORT))
             .build();
 
     @DynamicPropertySource
     static void registerProperties(DynamicPropertyRegistry registry) {
+        ExternalServices.register(registry);
+
         registry.add("spring.datasource.url", POSTGRESQL_CONTAINER::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRESQL_CONTAINER::getUsername);
         registry.add("spring.datasource.password", POSTGRESQL_CONTAINER::getPassword);

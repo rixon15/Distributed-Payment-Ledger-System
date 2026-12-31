@@ -55,6 +55,7 @@ same one whenever that request is repeated.
 | 201 | the payment has ended. `status` says how: `COMPLETED`, or `FAILED` with a `failureReason` |
 | 202 | still `PENDING` after 2 seconds; poll the `Location` header |
 | 422 `idempotency_key_reused` | the key belongs to a different request |
+| 429 `payment_limit_reached` | too many payments, or too much money, in a short time. Nothing was saved, so the same key may be used again later |
 | 503, 504 or 500 with `payment_outcome_unknown` | **the payment may exist.** Repeat the request with the same key: it returns the payment or creates it. A new key could pay twice |
 
 A failed payment is not an HTTP error: the request was handled, and the payment exists and can be looked up. The
@@ -96,6 +97,7 @@ What the called service checks is in the [auth-starter's threat model](../auth-s
 | Uses a captured proof for another request | `htm`, `htu` and `ath` checks | the query string isn't signed (RFC 9449 excludes it from `htu`), so the replay check is what protects it |
 | Spoofs the `Host` header to make a proof match | `htu` is compared with the configured `gateway.public-base-url` | |
 | Picks a weak signature algorithm | allowlist: PS256 and ES256 | as FAPI 2.0 requires |
+| Uses a stolen session to drain an account | [velocity limits](../README.md#velocity-limits) in payment-service | limits the damage, doesn't prevent it |
 | Uses a revoked token | a new exchange for every payment, internal token lifetime for reads | reads **up to 60s late**, see [Revocation](#revocation) |
 | Asks for another user's balance, or pays with their money | no request field names the caller | |
 | Probes for other users' payments | same 404 as for a missing one | payment-service logs the attempt |

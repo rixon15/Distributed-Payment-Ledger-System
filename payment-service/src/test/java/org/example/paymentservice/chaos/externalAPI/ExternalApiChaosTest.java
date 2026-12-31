@@ -5,6 +5,7 @@ import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.PaymentType;
 import org.example.paymentservice.service.PaymentService;
+import org.example.paymentservice.support.ExternalServices;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -40,7 +41,7 @@ class ExternalApiChaosTest {
 
     @RegisterExtension
     static WireMockExtension wireMock = WireMockExtension.newInstance()
-            .options(wireMockConfig().port(8081))
+            .options(wireMockConfig().port(ExternalServices.PORT))
             .build();
 
     private static final int REDIS_PORT = 6379;
@@ -66,6 +67,8 @@ class ExternalApiChaosTest {
 
     @DynamicPropertySource
     static void registerProperties(DynamicPropertyRegistry registry) {
+        ExternalServices.register(registry);
+
         registry.add("spring.datasource.url", () ->
                 POSTGRESQL_CONTAINER.getJdbcUrl() + "&sslmode=disable");
         registry.add("spring.datasource.username", POSTGRESQL_CONTAINER::getUsername);

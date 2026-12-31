@@ -17,6 +17,7 @@ public interface PaymentService {
      * @return the payment in its current state; for a repeated request the one created the first time
      * @throws org.example.paymentservice.core.exception.IdempotencyKeyReusedException if the key belongs to a
      * different request
+     * @throws org.example.paymentservice.core.exception.VelocityLimitExceededException if the user has reached a limit
      */
     Payment processPayment(UUID senderId, PaymentRequest request);
 

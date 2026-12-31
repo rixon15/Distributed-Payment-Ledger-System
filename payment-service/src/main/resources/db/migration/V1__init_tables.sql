@@ -29,4 +29,5 @@ CREATE TABLE payments
 
 ALTER TABLE payments ADD CONSTRAINT uc_payments_user_id_idempotency_key UNIQUE (user_id, idempotency_key);
 
+CREATE INDEX idx_payments_user_id_created_at ON payments (user_id, created_at);
 CREATE INDEX idx_outbox_events_aggregate_id ON outbox_events (aggregate_id);

@@ -14,6 +14,7 @@ import org.example.paymentservice.model.PaymentType;
 import org.example.paymentservice.repository.PaymentRepository;
 import org.example.paymentservice.scheduler.PaymentRecoveryScheduler;
 import org.example.paymentservice.service.PaymentService;
+import org.example.paymentservice.support.ExternalServices;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -68,7 +69,7 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
 
     @RegisterExtension
     static WireMockExtension wireMock = WireMockExtension.newInstance()
-            .options(wireMockConfig().port(8081))
+            .options(wireMockConfig().port(ExternalServices.PORT))
             .build();
 
     @BeforeEach
