@@ -35,7 +35,7 @@ class PaymentResultWaiterUnitTest {
     private PaymentRepository paymentRepository;
 
     @ParameterizedTest
-    @EnumSource(value = PaymentStatus.class, names = {"COMPLETED", "FAILED", "REFUNDED", "MANUAL_REVIEW"})
+    @EnumSource(value = PaymentStatus.class, names = {"COMPLETED", "FAILED", "REFUNDED"})
     void settledPaymentIsReturnedAtOnce(PaymentStatus status) {
         Payment settled = payment(status);
 

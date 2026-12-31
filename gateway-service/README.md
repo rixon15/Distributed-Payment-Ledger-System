@@ -49,7 +49,7 @@ The running gateway doesn't serve it.
 | `GET /v1/balance` | `{"balances": [...]}`, every account of the caller including closed ones, 404 if there are none |
 | `POST /v1/transfers` | pays another user: `{"receiverId": "<uuid>", "amount": "10.50", "currency": "USD"}` |
 | `POST /v1/deposits`, `POST /v1/withdrawals` | moves money between the caller's bank and balance: `{"amount": "10.50", "currency": "USD"}` |
-| `GET /v1/payments/{id}` | one of the caller's own payments; anyone else's is a 404 |
+| `GET /v1/payments/{id}` | one of the caller's own payments; anyone else's is a 404. `updatedAt` equals `createdAt` until the payment has ended |
 
 The user is always taken from the verified token, never from the request.
 

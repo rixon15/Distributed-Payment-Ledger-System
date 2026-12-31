@@ -3,7 +3,6 @@ package org.example.paymentservice.service;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.Payment;
 
-import java.util.List;
 import java.util.UUID;
 
 /**
@@ -31,10 +30,4 @@ public interface PaymentService {
      * Resumes processing for a previously stuck payment.
      */
     void resumeProcessing(UUID paymentId);
-
-    /**
-     * Claims a bounded set of stale payments for recovery. Call it outside a transaction, so that the claim is
-     * committed before {@link #resumeProcessing} is called.
-     */
-    List<UUID> claimStuckPayments(int batchSize);
 }

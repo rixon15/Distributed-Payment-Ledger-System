@@ -270,6 +270,7 @@ class PaymentControllerIntegrationTest {
                 .andExpect(jsonPath("$.amount").value("10.5000"))
                 .andExpect(jsonPath("$.currency").value("USD"))
                 .andExpect(jsonPath("$.receiverId").value(RECEIVER))
+                .andExpect(jsonPath("$.createdAt").value("2020-09-13T12:26:40Z"))
                 .andExpect(jsonPath("$.updatedAt").value("2023-11-14T22:13:20Z"));
     }
 
@@ -382,6 +383,7 @@ class PaymentControllerIntegrationTest {
             }
             complete(observer, GetPaymentStatusResponse.newBuilder().setTransactionId(ID).setStatus(status)
                     .setAmount(usd("10.5000")).setReceiverId(RECEIVER)
+                    .setCreatedAt(Timestamp.newBuilder().setSeconds(1_600_000_000))
                     .setUpdatedAt(Timestamp.newBuilder().setSeconds(1_700_000_000)).build());
         }
     }

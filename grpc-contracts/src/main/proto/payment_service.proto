@@ -89,5 +89,7 @@ message GetPaymentStatusResponse {
   org.example.gateway.common.Money amount = 3;
   string receiver_id = 4;
   FailureReason failure_reason = 5;
+  // The same as created_at until the payment has ended
   google.protobuf.Timestamp updated_at = 6;
+  google.protobuf.Timestamp created_at = 7;
 }

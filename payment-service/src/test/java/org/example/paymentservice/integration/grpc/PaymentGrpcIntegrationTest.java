@@ -202,6 +202,24 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
         assertThat(result.toString()).doesNotContainIgnoringCase("risk");
     }
 
+    /** Anyone who can tell the two apart knows that they were noticed. */
+    @Test
+    void paymentUnderReviewLooksLikeAnyUnfinishedOne() throws Exception {
+        stubRisk("MANUAL_REVIEW");
+        SubmitTransferRequest request = transfer("key-1", "10", RECEIVER).toBuilder().setMaxWaitMs(700).build();
+
+        long start = System.nanoTime();
+        SubmitPaymentResponse response = stub(caller).submitTransfer(request);
+
+        assertThat(response.hasPending()).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isGreaterThanOrEqualTo(Duration.ofMillis(650));
+
+        GetPaymentStatusResponse status = stub(caller).getPaymentStatus(lookUp(response.getPending().getTransactionId()));
+        assertThat(status.getUpdatedAt()).isEqualTo(status.getCreatedAt());
+        assertThat(status.toString()).doesNotContainIgnoringCase("risk");
+        assertThat(jdbcTemplate.queryForObject("SELECT count(*) FROM outbox_events", Integer.class)).isZero();
+    }
+
     @Test
     void someoneElsesPaymentLooksLikeAMissingOne_andTheAttemptIsLogged(CapturedOutput output) throws Exception {
         String id = stub(caller).submitTransfer(transfer("key-1", "10", RECEIVER)).getPending().getTransactionId();

@@ -16,14 +16,17 @@ public enum PaymentStatus {
     RECOVERING,
     /** Completed as a refund operation. */
     REFUNDED,
-    /** Requires manual handling: flagged by risk screening, or refused by the ledger after the bank moved money. */
+    /** Waits for an operator, see {@link ReviewReason}. */
     MANUAL_REVIEW;
 
-    /** Whether the payment stays in this state unless a person or a later refund changes it. */
+    /**
+     * Whether the payment has ended. {@code MANUAL_REVIEW} has not, and callers must not be able to tell it from any
+     * other unfinished payment: it would warn a fraudster. That includes how long they wait for an answer.
+     */
     public boolean isSettled() {
         return switch (this) {
-            case COMPLETED, FAILED, REFUNDED, MANUAL_REVIEW -> true;
-            case PENDING, AUTHORIZED, RECOVERING -> false;
+            case COMPLETED, FAILED, REFUNDED -> true;
+            case PENDING, AUTHORIZED, RECOVERING, MANUAL_REVIEW -> false;
         };
     }
 }

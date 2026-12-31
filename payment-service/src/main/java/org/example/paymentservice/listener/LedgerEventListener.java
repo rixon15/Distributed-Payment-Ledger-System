@@ -6,6 +6,7 @@ import org.example.paymentservice.core.exception.PaymentNotFoundException;
 import org.example.paymentservice.model.FailureReason;
 import org.example.paymentservice.model.Payment;
 import org.example.paymentservice.model.PaymentStatus;
+import org.example.paymentservice.model.ReviewReason;
 import org.example.paymentservice.repository.PaymentRepository;
 import org.example.paymentservice.service.strategy.WithdrawStrategy;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -92,23 +93,44 @@ public class LedgerEventListener {
     private void onReserve(UUID paymentId, boolean posted, String reason) {
         Payment payment = find(paymentId);
 
-        if (payment.getStatus() != PaymentStatus.PENDING && payment.getStatus() != PaymentStatus.RECOVERING) {
+        if (!awaitsReserve(payment)) {
             log.info("Payment {} is already in status {}. Skipping reserve result", paymentId, payment.getStatus());
             return;
         }
 
         if (!posted) {
             // Nothing was reserved, so the ledger has nothing to release and is not told
+            // Also ends a review, since there is nothing left to decide.
             reject(payment, PaymentStatus.FAILED, reason);
             return;
         }
 
         // Committed before the bank is called, so that recovery knows to continue there if we crash
         payment.setBankStepStarted(true);
+
+        if (payment.getReviewReason() == ReviewReason.RISK) {
+            // Remembered, because the ledger won't say it twice. If an operator approves, recovery goes to the bank.
+            paymentRepository.save(payment);
+            return;
+        }
+
+        // This answer is what a payment without progress was waiting for
+        payment.setStatus(PaymentStatus.PENDING);
+        payment.setReviewReason(null);
         payment = paymentRepository.save(payment);
 
         log.info("Ledger confirmed WITHDRAWAL_RESERVE. Calling bank for payment: {}", paymentId);
         withdrawStrategy.reconcilePaymentWithBank(payment);
+    }
+
+    /** Under review only if the bank wasn't asked yet: a repeated result must not send a payment to the bank again. */
+    private static boolean awaitsReserve(Payment payment) {
+        return switch (payment.getStatus()) {
+            case PENDING, RECOVERING -> true;
+            case MANUAL_REVIEW -> payment.getReviewReason() == ReviewReason.RISK
+                    || payment.getReviewReason() == ReviewReason.NO_PROGRESS;
+            case AUTHORIZED, FAILED, COMPLETED, REFUNDED -> false;
+        };
     }
 
     private void onFinalResult(UUID paymentId, boolean posted, PaymentStatus whenRejected, String reason) {
@@ -130,11 +152,16 @@ public class LedgerEventListener {
 
     private void reject(Payment payment, PaymentStatus status, String reason) {
         log.warn("Ledger rejected payment {}: {}. Moving it to {}", payment.getId(), reason, status);
-        payment.setStatus(status);
-        if (status == PaymentStatus.FAILED) {
+        String details = "Ledger rejected: " + reason;
+
+        if (status == PaymentStatus.MANUAL_REVIEW) {
+            payment.sendToReview(ReviewReason.LEDGER_REFUSED, details);
+        } else {
+            payment.setStatus(status);
+            payment.setReviewReason(null);
             payment.setFailureReason("NSF".equals(reason) ? FailureReason.INSUFFICIENT_FUNDS : FailureReason.REFUSED);
+            payment.setErrorMessage(details);
         }
-        payment.setErrorMessage("Ledger rejected: " + reason);
         paymentRepository.save(payment);
     }
 

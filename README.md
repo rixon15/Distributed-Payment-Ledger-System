@@ -66,6 +66,38 @@ It models real-world constraints like:
     * crashes
     * network failures
 
+* **Backs off:** attempts after 5, 10, 20... minutes, then every 4 hours
+
+* **Never guesses:** when the bank stays silent for 24 hours and 8 attempts, a person decides. The payment is not failed,
+  because the bank may have moved the money. Until then the funds stay reserved.
+
+* **Speaks up:** an `ALERT` log line and the metrics `payments.stuck` and `payments.in_review`, after 1 hour already
+
+### Manual review
+
+Payments wait for a person when risk screening flags them, when recovery gave up, or when the ledger refused to post
+money the bank had already moved. The user sees all of them as `PENDING`, with nothing that gives the review away.
+
+Decisions are made on the command line, by running payment-service with `review` as its first argument. This opens no
+port and only needs the database:
+
+```bash
+./mvnw -pl payment-service -am package -DskipTests
+java -jar payment-service/target/payment-service-0.0.1-SNAPSHOT.jar review list
+java -jar payment-service/target/payment-service-0.0.1-SNAPSHOT.jar review reject <id> --by=anna "--note=never arrived" --bank-ref=B-78
+```
+
+| Waiting because of | `retry` | `approve` | `reject` |
+|---|---|---|---|
+| `RISK` | | goes on, risk isn't asked again | fails |
+| `BANK_SILENT` | asks the bank for another round | the bank **has** moved the money | the bank has **not** moved it; reserved funds are released |
+| `NO_PROGRESS` | tries again | | fails |
+| `LEDGER_REFUSED` | | | not possible yet, needs refunds |
+
+`approve` and `reject` need the bank's reference if the bank was silent. Every decision is stored in `payment_reviews`
+with the operator, the reason and the effect. The operator's name is typed in, not verified, until
+authorization-service has roles.
+
 ## Financial Integrity
 
 * **Double-entry accounting**

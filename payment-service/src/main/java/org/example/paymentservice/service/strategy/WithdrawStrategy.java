@@ -51,6 +51,7 @@ public class WithdrawStrategy extends PaymentStrategy {
             return;
         }
 
+        payment.setReserveRequested(true);
         finalizeStatus(payment, PaymentStatus.PENDING, null);
     }
 

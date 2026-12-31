@@ -25,7 +25,6 @@ import java.util.UUID;
  */
 @Entity
 @Table(name = "payments", indexes = {
-        @Index(name = "idx_payment_status", columnList = "status"),
         @Index(name = "idx_payments_user_id_created_at", columnList = "user_id, created_at"),
         @Index(name = "uc_payments_user_id_idempotency_key", columnList = "user_id, idempotency_key", unique = true)
 })
@@ -86,6 +85,27 @@ public class Payment {
     /** Internal detail, never sent out. */
     private String errorMessage;
 
+    /** Set exactly while the status is {@code MANUAL_REVIEW}. */
+    @Enumerated(EnumType.STRING)
+    private ReviewReason reviewReason;
+
+    /** An operator has overruled the risk engine, so it isn't asked again. */
+    @Column(nullable = false)
+    private boolean riskCleared;
+
+    /** The ledger was asked to hold the funds of a withdrawal, so it must hear about it if the withdrawal fails. */
+    @Column(nullable = false)
+    private boolean reserveRequested;
+
+    @Column(nullable = false)
+    private int recoveryAttempts;
+
+    /** Null until recovery first takes up the payment, see {@code RecoveryProperties}. */
+    private LocalDateTime nextRecoveryAt;
+
+    /** When an operator last let the payment go on by itself. */
+    private LocalDateTime handedBackAt;
+
     @CreationTimestamp
     @Column(nullable = false)
     private LocalDateTime createdAt;
@@ -103,6 +123,17 @@ public class Payment {
     @DomainEvents
     Collection<PaymentSettledEvent> domainEvents() {
         return status.isSettled() ? List.of(new PaymentSettledEvent(id)) : List.of();
+    }
+
+    /** Since when it is up to us, and not to an operator, to finish this payment. */
+    public LocalDateTime unfinishedSince() {
+        return handedBackAt != null ? handedBackAt : createdAt;
+    }
+
+    public void sendToReview(ReviewReason reason, String details) {
+        status = PaymentStatus.MANUAL_REVIEW;
+        reviewReason = reason;
+        errorMessage = details;
     }
 
     /**
