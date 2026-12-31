@@ -3,6 +3,7 @@ package com.openfashion.ledgerservice.service;
 import com.openfashion.ledgerservice.dto.AccountBalance;
 import com.openfashion.ledgerservice.model.CurrencyType;
 
+import java.util.List;
 import java.util.UUID;
 
 /**
@@ -20,5 +21,14 @@ public interface BalanceQueryService {
      * when the user has no account in that currency
      */
     AccountBalance getBalance(UUID userId, CurrencyType currency);
+
+    /**
+     * Returns all of the user's balances ordered by currency, closed accounts included. Availability is handled as in
+     * {@link #getBalance}.
+     *
+     * @throws com.openfashion.ledgerservice.core.exceptions.AccountNotFoundException
+     * when the user has no account at all
+     */
+    List<AccountBalance> listBalances(UUID userId);
 
 }

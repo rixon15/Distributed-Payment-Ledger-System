@@ -12,6 +12,7 @@ import com.nimbusds.jwt.SignedJWT;
 import com.openfashion.ledgerservice.dto.TransactionRequest;
 import com.openfashion.ledgerservice.integration.base.AbstractIntegrationTest;
 import com.openfashion.ledgerservice.model.Account;
+import com.openfashion.ledgerservice.model.AccountStatus;
 import com.openfashion.ledgerservice.model.AccountType;
 import com.openfashion.ledgerservice.model.CurrencyType;
 import com.openfashion.ledgerservice.model.TransactionType;
@@ -26,8 +27,10 @@ import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.MetadataUtils;
+import org.example.grpc.ledger.Balance;
 import org.example.grpc.ledger.GetBalanceRequest;
 import org.example.grpc.ledger.LedgerServiceGrpc;
+import org.example.grpc.ledger.ListBalanceRequest;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,10 +54,11 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Over a real port, with a real signed token, against real Postgres and Redis. */
 @SpringBootTest(properties = "spring.grpc.server.port=0")
-class GetBalanceIntegrationTest extends AbstractIntegrationTest {
+class BalanceQueryIntegrationTest extends AbstractIntegrationTest {
 
     private static final RSAKey SIGNING_KEY = signingKey();
     private static final HttpServer JWKS_SERVER = jwksServer();
@@ -114,6 +118,33 @@ class GetBalanceIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void listsOnlyTheCallersAccounts_closedOnesIncluded_withPendingChanges() throws Exception {
+        UUID userId = UUID.randomUUID();
+        Account usd = createAccount(userId, CurrencyType.USD, AccountStatus.ACTIVE, "50.0000");
+        createAccount(userId, CurrencyType.EUR, AccountStatus.CLOSED, "0.0000");
+        Account stranger = createAccount("1.0000");
+        redisService.initializeSnapshotIfMissing(usd);
+        redisService.processBatchAtomic(List.of(transfer(usd, stranger, "20.0000")), UUID.randomUUID().toString());
+
+        List<Balance> balances = stub(token(userId, "ledger-service"))
+                .listBalances(ListBalanceRequest.getDefaultInstance()).getBalancesList();
+
+        assertThat(balances).extracting(b -> b.getBalance().getCurrency().name(), b -> b.getBalance().getAmount(),
+                        b -> b.getStatus().name())
+                .containsExactly(tuple("EUR", "0.0000", "CLOSED"), tuple("USD", "30.0000", "ACTIVE"));
+    }
+
+    @Test
+    void listingIsNotFound_whenUserHasNoAccountAtAll() throws Exception {
+        String token = token(UUID.randomUUID(), "ledger-service");
+
+        StatusRuntimeException failure = catchThrowableOfType(StatusRuntimeException.class,
+                () -> stub(token).listBalances(ListBalanceRequest.getDefaultInstance()));
+
+        assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND);
+    }
+
+    @Test
     void isNotFound_whenUserHasNoAccountInThatCurrency() throws Exception {
         Account usdOnly = createAccount("10.0000");
         String token = token(usdOnly.getUserId(), "ledger-service");
@@ -154,11 +185,16 @@ class GetBalanceIntegrationTest extends AbstractIntegrationTest {
     }
 
     private Account createAccount(String balance) {
+        return createAccount(UUID.randomUUID(), CurrencyType.USD, AccountStatus.ACTIVE, balance);
+    }
+
+    private Account createAccount(UUID userId, CurrencyType currency, AccountStatus status, String balance) {
         Account account = new Account();
-        account.setUserId(UUID.randomUUID());
+        account.setUserId(userId);
+        account.setStatus(status);
         account.setName("USER");
         account.setType(AccountType.ASSET);
-        account.setCurrency(CurrencyType.USD);
+        account.setCurrency(currency);
         account.setBalance(new BigDecimal(balance));
         return accountRepository.save(account);
     }

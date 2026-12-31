@@ -13,6 +13,7 @@ import org.testcontainers.utility.DockerImageName;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -37,12 +38,12 @@ class RedisBalanceReaderIntegrationTest {
                         Account account = new Account();
                         account.setId(UUID.randomUUID());
                         account.setBalance(new BigDecimal("5.0000"));
-                        assertThat(reader.read(account)).isEqualByComparingTo("5");
+                        assertThat(reader.read(List.of(account)).get(account.getId())).isEqualByComparingTo("5");
 
                         redis.stop();
 
                         long start = System.nanoTime();
-                        assertThatThrownBy(() -> reader.read(account)).isInstanceOf(DataAccessException.class);
+                        assertThatThrownBy(() -> reader.read(List.of(account))).isInstanceOf(DataAccessException.class);
                         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(2));
                     });
         }

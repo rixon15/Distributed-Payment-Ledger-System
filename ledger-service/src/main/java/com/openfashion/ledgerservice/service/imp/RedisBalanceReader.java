@@ -9,7 +9,11 @@ import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.stream.Stream;
 
 /**
  * Reads the balance a payment would be checked against: the persisted snapshot plus the changes accepted but not yet
@@ -27,9 +31,15 @@ public class RedisBalanceReader {
      */
     private static final RedisScript<List<String>> READ_BALANCE_SCRIPT = readBalanceScript("""
             -- KEYS[1]: DB_SNAPSHOT_KEY, KEYS[2]: PENDING_DELTA_KEY
-            -- ARGV[1]: Account ID, ARGV[2]: balance in Postgres
-            redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2])
-            return { redis.call('HGET', KEYS[1], ARGV[1]), redis.call('HGET', KEYS[2], ARGV[1]) or '0' }
+            -- ARGV: account ID and balance in Postgres, repeated per account
+            -- Returns: snapshot and pending delta, repeated per account
+            local result = {}
+            for i = 1, #ARGV, 2 do
+                redis.call('HSETNX', KEYS[1], ARGV[i], ARGV[i + 1])
+                result[#result + 1] = redis.call('HGET', KEYS[1], ARGV[i])
+                result[#result + 1] = redis.call('HGET', KEYS[2], ARGV[i]) or '0'
+            end
+            return result
             """);
 
     private final RedisTemplate<String, String> balanceReadTemplate;
@@ -38,15 +48,26 @@ public class RedisBalanceReader {
         this.balanceReadTemplate = balanceReadTemplate;
     }
 
-    public BigDecimal read(Account account) {
+    /** @return the current balance of each given account, by account id */
+    public Map<UUID, BigDecimal> read(List<Account> accounts) {
+        Object[] idsAndBalances = accounts.stream()
+                .flatMap(account -> Stream.of(account.getId().toString(), account.getBalance().toPlainString()))
+                .toArray();
+
         List<String> parts = balanceReadTemplate.execute(
                 READ_BALANCE_SCRIPT,
                 List.of(RedisServiceImp.DB_SNAPSHOT_KEY, RedisServiceImp.PENDING_DELTA_KEY),
-                account.getId().toString(),
-                account.getBalance().toPlainString()
+                idsAndBalances
         );
 
-        return MoneyUtil.format(new BigDecimal(parts.get(0)).add(new BigDecimal(parts.get(1))));
+        Map<UUID, BigDecimal> balances = new HashMap<>();
+        for (int i = 0; i < accounts.size(); i++) {
+            BigDecimal snapshot = new BigDecimal(parts.get(2 * i));
+            BigDecimal pendingDelta = new BigDecimal(parts.get(2 * i + 1));
+            balances.put(accounts.get(i).getId(), MoneyUtil.format(snapshot.add(pendingDelta)));
+        }
+
+        return balances;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

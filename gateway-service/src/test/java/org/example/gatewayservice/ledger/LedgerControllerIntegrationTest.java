@@ -16,11 +16,14 @@ import org.example.gatewayservice.core.config.GatewayProperties;
 import org.example.gatewayservice.core.error.GatewayExceptionHandler;
 import org.example.gatewayservice.grpc.ResolvedTokenClientInterceptor;
 import org.example.gatewayservice.routing.RouteAudienceResolver;
+import org.example.grpc.common.CurrencyType;
 import org.example.grpc.common.Money;
 import org.example.grpc.ledger.AccountStatus;
 import org.example.grpc.ledger.Balance;
 import org.example.grpc.ledger.GetBalanceRequest;
 import org.example.grpc.ledger.LedgerServiceGrpc;
+import org.example.grpc.ledger.ListBalanceRequest;
+import org.example.grpc.ledger.ListBalanceResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -196,6 +199,20 @@ class LedgerControllerIntegrationTest {
     }
 
     @Test
+    void balanceWithoutCurrency_listsEveryBalance() throws Exception {
+        when(phantomTokenResolver.resolve(any())).thenReturn(new InternalToken("ledger-service", "resolved-jwt-value"));
+
+        mockMvc.perform(get("/balance")
+                        .header("Authorization", "DPoP opaque-token")
+                        .header("DPoP", "dpop-proof-jwt"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.balances.length()").value(2))
+                .andExpect(jsonPath("$.balances[0].currency").value("EUR"))
+                .andExpect(jsonPath("$.balances[1].status").value("CLOSED"))
+                .andExpect(jsonPath("$.balances[1].updatedAt").isEmpty());
+    }
+
+    @Test
     void getBalance_mapsDownstreamNotFound_to404Problem() throws Exception {
         when(phantomTokenResolver.resolve(any())).thenReturn(new InternalToken("ledger-service", "resolved-jwt-value"));
         ledgerFailure.set(Status.NOT_FOUND.withDescription("account 42 missing for user 7"));
@@ -239,6 +256,17 @@ class LedgerControllerIntegrationTest {
 
         FakeLedgerServiceImpl(AtomicReference<Status> failure) {
             this.failure = failure;
+        }
+
+        @Override
+        public void listBalances(ListBalanceRequest request, StreamObserver<ListBalanceResponse> responseObserver) {
+            responseObserver.onNext(ListBalanceResponse.newBuilder()
+                    .addBalances(Balance.newBuilder().setAccountId("acct-1").setStatus(AccountStatus.ACTIVE)
+                            .setBalance(Money.newBuilder().setCurrency(CurrencyType.EUR).setAmount("5.0000")))
+                    .addBalances(Balance.newBuilder().setAccountId("acct-2").setStatus(AccountStatus.CLOSED)
+                            .setBalance(Money.newBuilder().setCurrency(CurrencyType.USD).setAmount("0.0000")))
+                    .build());
+            responseObserver.onCompleted();
         }
 
         @Override

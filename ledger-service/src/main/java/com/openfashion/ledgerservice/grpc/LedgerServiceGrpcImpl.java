@@ -39,7 +39,11 @@ public class LedgerServiceGrpcImpl extends LedgerServiceGrpc.LedgerServiceImplBa
 
     @Override
     public void listBalances(ListBalanceRequest request, StreamObserver<ListBalanceResponse> responseObserver) {
-        responseObserver.onError(Status.UNIMPLEMENTED.withDescription("listBalances not yet implemented").asRuntimeException());
+        ListBalanceResponse.Builder response = ListBalanceResponse.newBuilder();
+        balanceQueryService.listBalances(callerId()).forEach(balance -> response.addBalances(toProto(balance)));
+
+        responseObserver.onNext(response.build());
+        responseObserver.onCompleted();
     }
 
     @Override
