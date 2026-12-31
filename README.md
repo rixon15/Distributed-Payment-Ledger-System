@@ -53,8 +53,8 @@ It models real-world constraints like:
 
 | Layer  |                Strategy                |
 |--------|:--------------------------------------:|
-| API    |        Redis ```SETNX``` locks         |
-| DB     |           Unique constraints           |
+| API    | Request fingerprint per key: a repeat returns the first payment, a different request is refused |
+| DB     | Unique (user, idempotency key) |
 | Ledger | Ledger + ``` ON CONFLICT DO NOTHING``` |
 
 ## Self-Healing Recovery
@@ -79,7 +79,7 @@ It models real-world constraints like:
 
 ```mermaid
 sequenceDiagram
-    participant User
+    participant GW as Gateway
     participant Pay as Payment Service
     participant Risk as Risk Engine
     participant DB_P as Payment DB (Outbox)
@@ -87,13 +87,13 @@ sequenceDiagram
     participant Redis
     participant Ledger as Ledger Service
     participant DB_L as Ledger DB
-    User ->> Pay: POST /payments/execute
+    GW ->> Pay: gRPC SubmitTransfer (user from the internal JWT)
     activate Pay
-    Pay ->> Redis: Acquire Idempotency Lock
+    Pay ->> DB_P: Insert Payment (PENDING), unique per user and idempotency key
     Pay ->> Risk: POST /evaluate
     Risk -->> Pay: 200 OK (APPROVED)
     Pay ->> DB_P: Save Payment (AUTHORIZED) & Outbox Event
-    Pay -->> User: 202 ACCEPTED
+    Pay -->> GW: payment id, pending
     deactivate Pay
     DB_P -->> Kafka: Debezium publishes 'transaction.request'
     Kafka ->> Ledger: Consume (Parallel)
@@ -171,7 +171,7 @@ sequenceDiagram
 ### Tech
 
 * Spring Boot
-* AOP (Idempotency)
+* gRPC server, internal JWT per call
 * Kafka
 
 ### Data Model

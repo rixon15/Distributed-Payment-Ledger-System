@@ -2,48 +2,47 @@ package org.example.paymentservice.integration.idempotency;
 
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
+import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.integration.base.AbstractIntegrationTest;
+import org.example.paymentservice.model.Payment;
 import org.example.paymentservice.model.PaymentType;
+import org.example.paymentservice.service.PaymentService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.web.servlet.MockMvc;
-import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
-import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SpringBootTest
-@AutoConfigureMockMvc
 class PaymentIdempotencyIntegrationTest extends AbstractIntegrationTest {
 
-    private static final Duration WAIT_TIMEOUT = Duration.ofSeconds(5);
-    private static final String IDEMPOTENCY_KEY = "payment:idempotency:set";
-    private static final String REQUEST_LOCK_PREFIX = "request_lock:";
+    private static final UUID RECEIVER = UUID.randomUUID();
 
     @Autowired
-    private MockMvc mockMvc;
-    @Autowired
-    private ObjectMapper objectMapper;
+    private PaymentService paymentService;
     @Autowired
     private JdbcTemplate jdbcTemplate;
-    @Autowired
-    private StringRedisTemplate redisTemplate;
 
     @RegisterExtension
     static WireMockExtension wireMockServer = WireMockExtension.newInstance()
@@ -53,8 +52,6 @@ class PaymentIdempotencyIntegrationTest extends AbstractIntegrationTest {
     @BeforeEach
     void resetState() {
         jdbcTemplate.execute("TRUNCATE TABLE outbox_events, payments CASCADE");
-        redisTemplate.delete(List.of(IDEMPOTENCY_KEY));
-        deleteByPrefix(REQUEST_LOCK_PREFIX);
 
         wireMockServer.stubFor(WireMock.post(WireMock.urlEqualTo("/mock-risk-engine/evaluate"))
                 .willReturn(WireMock.aResponse()
@@ -81,295 +78,94 @@ class PaymentIdempotencyIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void sequentialDuplicate_sameIdempotencyKey_createSinglePaymentAndSingleOutbox() throws Exception {
-        String idempotencyKey = "idem-" + UUID.randomUUID();
+    void repeatedRequest_returnsTheSamePayment() {
         UUID senderId = UUID.randomUUID();
-        UUID receiverId = UUID.randomUUID();
+        PaymentRequest request = transfer("key-1", "10.0000");
 
-        PaymentRequest request = new PaymentRequest(
-                receiverId,
-                idempotencyKey,
-                PaymentType.TRANSFER,
-                new BigDecimal("100.0000"),
-                "USD"
-        );
+        Payment first = paymentService.processPayment(senderId, request);
+        Payment second = paymentService.processPayment(senderId, request);
 
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().is2xxSuccessful());
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isConflict());
-
-        awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
-        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 1);
+        assertThat(second.getId()).isEqualTo(first.getId());
+        assertOutboxCount(1);
     }
 
     @Test
-    void concurrentDuplicate_sameIdempotencyKey_createsSinglePaymentAndSingleOutbox() throws InterruptedException, ExecutionException, TimeoutException {
-        String idempotencyKey = "idem-" + UUID.randomUUID();
+    void sameAmountWrittenDifferently_isTheSameRequest() {
         UUID senderId = UUID.randomUUID();
-        UUID receiverId = UUID.randomUUID();
 
-        PaymentRequest request = new PaymentRequest(
-                receiverId,
-                idempotencyKey,
-                PaymentType.TRANSFER,
-                new BigDecimal("100.0000"),
-                "USD"
+        Payment first = paymentService.processPayment(senderId, transfer("key-1", "10.0"));
+        Payment second = paymentService.processPayment(senderId, transfer("key-1", "10.00"));
+
+        assertThat(second.getId()).isEqualTo(first.getId());
+        assertOutboxCount(1);
+    }
+
+    static Stream<PaymentRequest> requestsThatDifferInOneField() {
+        return Stream.of(
+                new PaymentRequest(UUID.randomUUID(), "key-1", PaymentType.TRANSFER, new BigDecimal("10.0000"), "USD"),
+                new PaymentRequest(null, "key-1", PaymentType.DEPOSIT, new BigDecimal("10.0000"), "USD"),
+                new PaymentRequest(RECEIVER, "key-1", PaymentType.TRANSFER, new BigDecimal("10.0001"), "USD"),
+                new PaymentRequest(RECEIVER, "key-1", PaymentType.TRANSFER, new BigDecimal("10.0000"), "EUR")
         );
+    }
 
-        int threads = 10;
+    @ParameterizedTest
+    @MethodSource("requestsThatDifferInOneField")
+    void keyReusedForADifferentRequest_isRefused(PaymentRequest different) {
+        UUID senderId = UUID.randomUUID();
+        paymentService.processPayment(senderId, transfer("key-1", "10.0000"));
 
-        ExecutorService pool = Executors.newFixedThreadPool(threads);
-        CountDownLatch ready = new CountDownLatch(threads);
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, different))
+                .isInstanceOf(IdempotencyKeyReusedException.class);
+
+        assertPaymentCount(1);
+        assertOutboxCount(1);
+    }
+
+    @Test
+    void anotherUsersKey_isNoObstacle() {
+        PaymentRequest request = transfer("key-1", "10.0000");
+
+        Payment first = paymentService.processPayment(UUID.randomUUID(), request);
+        Payment second = paymentService.processPayment(UUID.randomUUID(), request);
+
+        assertThat(second.getId()).isNotEqualTo(first.getId());
+        assertOutboxCount(2);
+    }
+
+    @Test
+    void fiftyIdenticalRequestsAtOnce_createOnePaymentAndAllReturnIt() throws Exception {
+        UUID senderId = UUID.randomUUID();
+        PaymentRequest request = transfer("key-1", "10.0000");
         CountDownLatch start = new CountDownLatch(1);
+        List<Future<Payment>> answers = new ArrayList<>();
 
-        List<Future<Integer>> futures = new CopyOnWriteArrayList<>();
-
-        for (int i = 0; i < threads; i++) {
-            futures.add(pool.submit(() -> {
-                ready.countDown();
-                boolean started = start.await(5, TimeUnit.SECONDS);
-                assertThat(started).isTrue();
-
-                var result = mockMvc.perform(post("/payments/execute")
-                                .header("X-User-ID", senderId)
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .content(objectMapper.writeValueAsString(request)))
-                        .andReturn();
-
-                return result.getResponse().getStatus();
-            }));
-        }
-
-        boolean allReady = ready.await(5, TimeUnit.SECONDS);
-        assertThat(allReady).isTrue();
-        start.countDown();
-
-        int successCount = 0;
-        int conflictCount = 0;
-
-        for (Future<Integer> future : futures) {
-
-            Integer status = future.get(10, TimeUnit.SECONDS);
-
-            if (status >= 200 && status < 300) {
-                successCount++;
-            } else if (status == 409) {
-
-                conflictCount++;
+        try (ExecutorService pool = Executors.newFixedThreadPool(50)) {
+            for (int i = 0; i < 50; i++) {
+                answers.add(pool.submit(() -> {
+                    start.await();
+                    return paymentService.processPayment(senderId, request);
+                }));
             }
+            start.countDown();
 
+            Set<UUID> ids = new HashSet<>();
+            for (Future<Payment> answer : answers) {
+                ids.add(answer.get(15, TimeUnit.SECONDS).getId());
+            }
+            assertThat(ids).hasSize(1);
         }
 
-        pool.shutdownNow();
-
-        assertThat(successCount).isEqualTo(1);
-        assertThat(conflictCount).isEqualTo(9);
-        awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
-        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 1);
+        assertPaymentCount(1);
+        assertOutboxCount(1);
+        wireMockServer.verify(1, WireMock.postRequestedFor(WireMock.urlEqualTo("/mock-risk-engine/evaluate")));
     }
 
-    @Test
-    void sameIdempotencyKey_differentPayload_isRejectedAsDuplicate() throws Exception {
-        String idempotencyKey = "idme-" + UUID.randomUUID();
-        UUID senderId = UUID.randomUUID();
-
-        PaymentRequest first = new PaymentRequest(
-                UUID.randomUUID(),
-                idempotencyKey,
-                PaymentType.TRANSFER,
-                new BigDecimal("10.0000"),
-                "USD"
-        );
-
-        PaymentRequest second = new PaymentRequest(
-                UUID.randomUUID(),
-                idempotencyKey,
-                PaymentType.TRANSFER,
-                new BigDecimal("10.0000"),
-                "USD"
-        );
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-Id", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(first)))
-                .andExpect(status().is2xxSuccessful());
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-Id", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(second)))
-                .andExpect(status().isConflict());
-
-        awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
-        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 1);
+    private void assertPaymentCount(int expected) {
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payments", Integer.class)).isEqualTo(expected);
     }
 
-    @Test
-    void sameIdempotencyKey_differentPaymentType_isRejectedAsDuplicate() throws Exception {
-        String idempotencyKey = "idem-" + UUID.randomUUID();
-        UUID senderId = UUID.randomUUID();
-
-        PaymentRequest transfer = new PaymentRequest(
-                UUID.randomUUID(),
-                idempotencyKey,
-                PaymentType.TRANSFER,
-                new BigDecimal("10.0000"),
-                "USD"
-        );
-
-        PaymentRequest deposit = new PaymentRequest(
-                null,
-                idempotencyKey,
-                PaymentType.DEPOSIT,
-                new BigDecimal("10.0000"),
-                "USD"
-        );
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(transfer)))
-                .andExpect(status().is2xxSuccessful());
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(deposit)))
-                .andExpect(status().isConflict());
-
-        awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
-    }
-
-    @Test
-    void sameIdempotencyKey_differentSenderHeader_isRejectedAsDuplicate() throws Exception {
-        String idempotencyKey = "idem-" + UUID.randomUUID();
-        UUID senderA = UUID.randomUUID();
-        UUID senderB = UUID.randomUUID();
-
-        PaymentRequest request = new PaymentRequest(
-                UUID.randomUUID(),
-                idempotencyKey,
-                PaymentType.TRANSFER,
-                new BigDecimal("100.0000"),
-                "USD"
-        );
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderA)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().is2xxSuccessful());
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderB)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isConflict());
-
-        awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
-    }
-
-    @Test
-    void differentIdempotencyKeys_samePayload_createsTwoPayments() throws Exception {
-        UUID sender = UUID.randomUUID();
-        UUID receiver = UUID.randomUUID();
-
-        PaymentRequest first = new PaymentRequest(
-                receiver,
-                "idem-" + UUID.randomUUID(),
-                PaymentType.TRANSFER,
-                new BigDecimal("10.0000"),
-                "USD"
-        );
-
-        PaymentRequest second = new PaymentRequest(
-                receiver,
-                "idem-" + UUID.randomUUID(),
-                PaymentType.TRANSFER,
-                new BigDecimal("25.0000"),
-                "USD"
-        );
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", sender)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(first)))
-                .andExpect(status().is2xxSuccessful());
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", sender)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(second)))
-                .andExpect(status().is2xxSuccessful());
-
-        awaitPaymentCountByIdempotencyKey(first.idempotencyKey(), 1, WAIT_TIMEOUT);
-        awaitPaymentCountByIdempotencyKey(second.idempotencyKey(), 1, WAIT_TIMEOUT);
-
-        Integer total = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payments", Integer.class);
-        assertThat(total).isEqualTo(2);
-    }
-
-    @Test
-    void highContention_50ConcurrentRequests_sameIdempotencyKey_stillSingleInsert() throws InterruptedException, ExecutionException, TimeoutException {
-        String idempotencyKey = "idem-" + UUID.randomUUID();
-        UUID senderId = UUID.randomUUID();
-        UUID receiverId = UUID.randomUUID();
-
-        PaymentRequest request = new PaymentRequest(
-                receiverId,
-                idempotencyKey,
-                PaymentType.TRANSFER,
-                new BigDecimal("25.0000"),
-                "USD"
-        );
-
-        int threads = 50;
-        ExecutorService pool = Executors.newFixedThreadPool(threads);
-        CountDownLatch ready = new CountDownLatch(threads);
-        CountDownLatch start = new CountDownLatch(1);
-
-        List<Future<Integer>> futures = new CopyOnWriteArrayList<>();
-
-        for (int i = 0; i < threads; i++) {
-            futures.add(pool.submit(() -> {
-                ready.countDown();
-                assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
-                return mockMvc.perform(post("/payments/execute")
-                                .header("X-User-ID", senderId.toString())
-                                .contentType(MediaType.APPLICATION_JSON)
-                                .content(objectMapper.writeValueAsString(request)))
-                        .andReturn()
-                        .getResponse()
-                        .getStatus();
-            }));
-        }
-
-        assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
-        start.countDown();
-
-        int success = 0;
-        int conflict = 0;
-
-        for (Future<Integer> future : futures) {
-            int status = future.get(15, TimeUnit.SECONDS);
-            if (status >= 200 && status < 300) success++;
-            if (status == 409) conflict++;
-        }
-
-        pool.shutdownNow();
-
-        assertThat(success).isEqualTo(1);
-        assertThat(conflict).isEqualTo(threads - 1);
-
-        awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
+    private static PaymentRequest transfer(String key, String amount) {
+        return new PaymentRequest(RECEIVER, key, PaymentType.TRANSFER, new BigDecimal(amount), "USD");
     }
 }

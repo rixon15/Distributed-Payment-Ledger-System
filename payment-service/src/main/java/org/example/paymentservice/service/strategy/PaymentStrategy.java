@@ -44,14 +44,15 @@ public abstract class PaymentStrategy {
     public abstract void execute(Payment payment, PaymentRequest request);
 
     /**
-     * Marks payment failed. Only a withdrawal tells the ledger, which then releases the reserved funds. For every
-     * other type the ledger has not heard of the payment yet, so there is nothing to undo.
+     * Marks payment failed because of the bank. Only a withdrawal tells the ledger, which then releases the reserved
+     * funds. For every other type the ledger has not heard of the payment yet, so there is nothing to undo.
      */
     protected void handleFailure(Payment payment, String internalReason, String userMessage) {
         log.warn("Payment {} failed: {}", payment.getId(), internalReason);
 
         tx.executeWithoutResult(_ -> {
             payment.setStatus(PaymentStatus.FAILED);
+            payment.setFailureReason(FailureReason.DECLINED_BY_BANK);
             payment.setErrorMessage(internalReason);
             paymentRepository.save(payment);
 

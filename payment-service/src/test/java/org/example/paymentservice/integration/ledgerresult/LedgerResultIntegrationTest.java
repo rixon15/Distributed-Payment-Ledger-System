@@ -7,6 +7,7 @@ import org.awaitility.Awaitility;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.integration.base.AbstractIntegrationTest;
 import org.example.paymentservice.model.CurrencyType;
+import org.example.paymentservice.model.FailureReason;
 import org.example.paymentservice.model.Payment;
 import org.example.paymentservice.model.PaymentStatus;
 import org.example.paymentservice.model.PaymentType;
@@ -100,6 +101,7 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
 
         awaitStatus(paymentId, PaymentStatus.FAILED);
         assertThat(reload(paymentId).getErrorMessage()).contains("NSF");
+        assertThat(reload(paymentId).getFailureReason()).isEqualTo(FailureReason.INSUFFICIENT_FUNDS);
         assertOutboxCount(0);
     }
 
@@ -302,9 +304,8 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
 
     private Payment submitDeposit() {
         String key = "deposit-" + UUID.randomUUID();
-        paymentService.processPayment(UUID.randomUUID(),
+        return paymentService.processPayment(UUID.randomUUID(),
                 new PaymentRequest(null, key, PaymentType.DEPOSIT, new BigDecimal("50.0000"), "USD"));
-        return paymentRepository.findByIdempotencyKey(key).orElseThrow();
     }
 
     private UUID saveStuckPayment(PaymentStatus status) {
@@ -328,6 +329,7 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
                 .receiverId(type == PaymentType.TRANSFER ? UUID.randomUUID() : userId)
                 .type(type)
                 .idempotencyKey("ledger-result-" + UUID.randomUUID())
+                .requestFingerprint("not-relevant-here")
                 .amount(new BigDecimal("100.0000"))
                 .currency(CurrencyType.USD)
                 .status(status)

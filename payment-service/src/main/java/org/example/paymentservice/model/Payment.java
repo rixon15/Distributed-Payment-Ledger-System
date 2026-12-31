@@ -22,11 +22,8 @@ import java.util.UUID;
  */
 @Entity
 @Table(name = "payments", indexes = {
-        @Index(name = "idx_payment_user", columnList = "user_id"),
         @Index(name = "idx_payment_status", columnList = "status"),
-        @Index(name = "idx_idempotency", columnList = "idempotency_key", unique = true)
-        // Note: Idempotency Key should be unique at the DB level for safety
-
+        @Index(name = "uc_payments_user_id_idempotency_key", columnList = "user_id, idempotency_key", unique = true)
 })
 @Data
 @NoArgsConstructor
@@ -49,9 +46,13 @@ public class Payment {
     @Enumerated(EnumType.STRING)
     private PaymentType type;
 
-    /** Client-provided deduplication key; enforced unique in DB. */
-    @Column(nullable = false, unique = true)
+    /** Client-provided deduplication key; unique per user, enforced in DB. */
+    @Column(nullable = false)
     private String idempotencyKey;
+
+    /** Hash of the request the key was first used for, see {@code RequestFingerprint}. */
+    @Column(nullable = false, length = 64)
+    private String requestFingerprint;
 
     @Column(nullable = false, precision = 19, scale = 4)
     private BigDecimal amount;
@@ -74,6 +75,11 @@ public class Payment {
     /** External bank transaction correlation id, if available. */
     private String externalTransactionId;
 
+    /** What the user may know about a failure. */
+    @Enumerated(EnumType.STRING)
+    private FailureReason failureReason;
+
+    /** Internal detail, never sent out. */
     private String errorMessage;
 
     @CreationTimestamp

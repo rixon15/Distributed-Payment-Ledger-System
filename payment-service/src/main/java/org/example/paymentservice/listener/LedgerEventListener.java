@@ -3,6 +3,7 @@ package org.example.paymentservice.listener;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
+import org.example.paymentservice.model.FailureReason;
 import org.example.paymentservice.model.Payment;
 import org.example.paymentservice.model.PaymentStatus;
 import org.example.paymentservice.repository.PaymentRepository;
@@ -130,6 +131,9 @@ public class LedgerEventListener {
     private void reject(Payment payment, PaymentStatus status, String reason) {
         log.warn("Ledger rejected payment {}: {}. Moving it to {}", payment.getId(), reason, status);
         payment.setStatus(status);
+        if (status == PaymentStatus.FAILED) {
+            payment.setFailureReason("NSF".equals(reason) ? FailureReason.INSUFFICIENT_FUNDS : FailureReason.REFUSED);
+        }
         payment.setErrorMessage("Ledger rejected: " + reason);
         paymentRepository.save(payment);
     }

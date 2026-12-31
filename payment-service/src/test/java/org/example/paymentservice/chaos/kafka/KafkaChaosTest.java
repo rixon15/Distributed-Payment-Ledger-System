@@ -10,6 +10,7 @@ import org.example.paymentservice.model.OutboxEvent;
 import org.example.paymentservice.model.Payment;
 import org.example.paymentservice.model.PaymentStatus;
 import org.example.paymentservice.model.PaymentType;
+import org.example.paymentservice.service.PaymentService;
 import org.example.paymentservice.repository.OutboxRepository;
 import org.example.paymentservice.repository.PaymentRepository;
 import org.junit.jupiter.api.AfterEach;
@@ -19,14 +20,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -35,7 +32,6 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
-import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -46,11 +42,8 @@ import java.util.UUID;
 
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest
-@AutoConfigureMockMvc
 @Testcontainers
 @ActiveProfiles("test")
 @SuppressWarnings("resource")
@@ -128,16 +121,10 @@ class KafkaChaosTest {
     }
 
     @Autowired
-    private MockMvc mockMvc;
-
-    @Autowired
-    private ObjectMapper objectMapper;
+    private PaymentService paymentService;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
-
-    @Autowired
-    private StringRedisTemplate redisTemplate;
 
     @Autowired
     private PaymentRepository paymentRepository;
@@ -148,8 +135,6 @@ class KafkaChaosTest {
     @BeforeEach
     void resetStateAndStubDependencies() {
         jdbcTemplate.execute("TRUNCATE TABLE outbox_events, payments CASCADE");
-        deleteByPrefix("request_lock:");
-        redisTemplate.delete(List.of("payment:idempotency:set"));
 
         stubRiskApproved();
         stubBankApproved();
@@ -172,16 +157,12 @@ class KafkaChaosTest {
 
         kafkaProxy.disable();
 
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(withdrawalRequest(key))))
-                .andExpect(status().isAccepted());
+        paymentService.processPayment(senderId, withdrawalRequest(key));
 
         awaitPaymentCountByIdempotencyKey(key, 1, WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.WITHDRAWAL, 1);
 
-        Payment payment = paymentRepository.findByIdempotencyKey(key).orElseThrow();
+        Payment payment = paymentRepository.findByUserIdAndIdempotencyKey(senderId, key).orElseThrow();
         assertThat(payment.getUserId()).isEqualTo(senderId);
         assertThat(payment.getType()).isEqualTo(PaymentType.WITHDRAWAL);
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
@@ -201,18 +182,12 @@ class KafkaChaosTest {
 
         kafkaProxy.toxics().latency("kafka-latency", ToxicDirection.DOWNSTREAM, 2000);
 
-
-        mockMvc.perform(post("/payments/execute")
-                        .header("X-User-ID", senderId)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(withdrawalRequest(key))))
-                .andExpect(status().isAccepted());
-
+        paymentService.processPayment(senderId, withdrawalRequest(key));
 
         awaitPaymentCountByIdempotencyKey(key, 1, WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.WITHDRAWAL, 1);
 
-        Payment payment = paymentRepository.findByIdempotencyKey(key).orElseThrow();
+        Payment payment = paymentRepository.findByUserIdAndIdempotencyKey(senderId, key).orElseThrow();
         assertThat(payment.getUserId()).isEqualTo(senderId);
         assertThat(payment.getType()).isEqualTo(PaymentType.WITHDRAWAL);
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
@@ -222,7 +197,6 @@ class KafkaChaosTest {
         assertThat(outbox.getPayload()).contains("\"status\": \"PENDING\"");
 
     }
-
 
     private PaymentRequest withdrawalRequest(String idempotencyKey) {
         return new PaymentRequest(
@@ -270,13 +244,6 @@ class KafkaChaosTest {
 
         assertThat(matches).isNotEmpty();
         return matches.getLast();
-    }
-
-    private void deleteByPrefix(String prefix) {
-        var keys = redisTemplate.keys(prefix + "*");
-        if (keys != null && !keys.isEmpty()) {
-            redisTemplate.delete(keys);
-        }
     }
 
     private void awaitPaymentCountByIdempotencyKey(String key, int expected, Duration timeout) {

@@ -1,6 +1,5 @@
 package org.example.paymentservice.repository;
 
-import jakarta.validation.constraints.NotBlank;
 import org.example.paymentservice.model.Payment;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
@@ -21,12 +20,11 @@ import java.util.UUID;
 public interface PaymentRepository extends JpaRepository<Payment, UUID> {
 
     /**
-     * Finds an existing payment by idempotency key.
+     * Finds the payment a user created with an idempotency key. Keys of other users are never considered.
      *
-     * @param s client-supplied idempotency key
      * @return existing payment if already created
      */
-    Optional<Payment> findByIdempotencyKey(@NotBlank String s);
+    Optional<Payment> findByUserIdAndIdempotencyKey(UUID userId, String idempotencyKey);
 
     /**
      * Claims stale payments for recovery processing. {@code RECOVERING} is included for payments whose previous
