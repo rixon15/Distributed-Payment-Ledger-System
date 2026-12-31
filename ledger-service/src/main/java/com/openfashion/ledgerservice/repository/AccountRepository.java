@@ -22,6 +22,7 @@ public interface AccountRepository extends JpaRepository<Account, UUID> {
     Optional<Account> findByUserIdAndCurrency(UUID userId, CurrencyType currency);
     Optional<Account> findByNameAndCurrency(String name, CurrencyType currency);
 
+    List<Account> findByUserIdOrderByCurrency(UUID userId);
     List<Account> findByUserIdIn(Set<UUID> userIds);
 
 }

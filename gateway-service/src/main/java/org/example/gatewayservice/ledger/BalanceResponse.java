@@ -1,5 +1,7 @@
 package org.example.gatewayservice.ledger;
 
+import org.jspecify.annotations.Nullable;
+
 import java.time.Instant;
 
 public record BalanceResponse(
@@ -7,6 +9,6 @@ public record BalanceResponse(
         String currency,
         String amount,
         String status,
-        Instant updatedAt
+        @Nullable Instant updatedAt
 ) {
 }

@@ -197,25 +197,29 @@ sequenceDiagram
 | postings      |   Debit/Credit entries    |
 | outbox_events | Reliable event publishing |
 
+## Gateway Service (Public API)
+
+* Accepts DPoP-bound opaque tokens and exchanges them for short-lived internal JWTs
+* Calls the internal services over gRPC
+* Serves balances; payments are next
+
+Design, error mapping and threat model: [gateway-service/README.md](gateway-service/README.md)
+
+## Authorization Service
+
+* OAuth2 login: PAR, PKCE, `private_key_jwt`, DPoP
+* Issues opaque tokens to clients and single-audience JWTs to the gateway
+* Signing keys with scheduled rotation
+
+Internal services verify those JWTs with the [auth-starter](auth-starter/README.md).
+
 # Roadmap
-
-## Authentication Service
-
-* JWT + OAuth2
-* Refresh token rotation
-* Redis-backed revocation
 
 ## Notification Service
 
 * Event-driven (Kafka consumers)
 * Email (SendGrid), SMS (Twilio)
 * DLQ + rate limiting
-
-## API Gateway (DevOps-owned)
-
-* Routing
-* Rate limiting
-* JWT validation
 
 ## Tech Stack
 

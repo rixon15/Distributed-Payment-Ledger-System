@@ -19,6 +19,7 @@ class PhantomTokenResolverTest {
     private static final String DPOP_PROOF = "proof-jwt";
     private static final String HTTP_METHOD = "GET";
     private static final String HTTP_URI = "https://gateway.internal/balance";
+    private static final String AUDIENCE = "ledger-service";
 
     private TokenCacheService tokenCacheService;
     private DpopProofValidator dpopProofValidator;
@@ -39,19 +40,19 @@ class PhantomTokenResolverTest {
     @Test
     void resolve_usesCachedToken_onCacheHit() {
         CachedToken cached = new CachedToken("jwt-value", "jkt-thumbprint", Instant.now().plusSeconds(60));
-        when(tokenCacheService.get(OPAQUE_TOKEN)).thenReturn(Optional.of(cached));
+        when(tokenCacheService.get(OPAQUE_TOKEN, AUDIENCE)).thenReturn(Optional.of(cached));
         when(dpopProofValidator.validate(any())).thenReturn("jti-1");
 
-        String result = resolver.resolve(new TokenResolutionRequest(OPAQUE_TOKEN, DPOP_PROOF, HTTP_METHOD, HTTP_URI));
+        InternalToken result = resolver.resolve(new TokenResolutionRequest(OPAQUE_TOKEN, DPOP_PROOF, HTTP_METHOD, HTTP_URI, AUDIENCE));
 
-        assertThat(result).isEqualTo("jwt-value");
+        assertThat(result).isEqualTo(new InternalToken(AUDIENCE, "jwt-value"));
         verify(dpopReplayGuard).checkAndRecord("jti-1");
         verifyNoInteractions(authServiceStub);
     }
 
     @Test
     void resolve_exchangesAndCaches_onCacheMiss() {
-        when(tokenCacheService.get(OPAQUE_TOKEN)).thenReturn(Optional.empty());
+        when(tokenCacheService.get(OPAQUE_TOKEN, AUDIENCE)).thenReturn(Optional.empty());
         when(dpopProofValidator.validate(any())).thenReturn("jti-1");
 
         Instant expiresAt = Instant.now().plusSeconds(45);
@@ -64,38 +65,39 @@ class PhantomTokenResolverTest {
                 .build();
         when(authServiceStub.exchangeToken(any())).thenReturn(response);
 
-        String result = resolver.resolve(new TokenResolutionRequest(OPAQUE_TOKEN, DPOP_PROOF, HTTP_METHOD, HTTP_URI));
+        InternalToken result = resolver.resolve(new TokenResolutionRequest(OPAQUE_TOKEN, DPOP_PROOF, HTTP_METHOD, HTTP_URI, AUDIENCE));
 
-        assertThat(result).isEqualTo("fresh-jwt");
-        verify(tokenCacheService).put(eq(OPAQUE_TOKEN), argThat(token ->
+        assertThat(result).isEqualTo(new InternalToken(AUDIENCE, "fresh-jwt"));
+        verify(authServiceStub).exchangeToken(argThat(request -> request.getResource().equals(AUDIENCE)));
+        verify(tokenCacheService).put(eq(OPAQUE_TOKEN), eq(AUDIENCE), argThat(token ->
                 token.accessToken().equals("fresh-jwt") && token.cnfJkt().equals("fresh-jkt")));
         verify(dpopReplayGuard).checkAndRecord("jti-1");
     }
 
     @Test
     void resolve_throws_whenExchangeReturnsInvalid() {
-        when(tokenCacheService.get(OPAQUE_TOKEN)).thenReturn(Optional.empty());
+        when(tokenCacheService.get(OPAQUE_TOKEN, AUDIENCE)).thenReturn(Optional.empty());
 
         TokenExchangeResponse response = TokenExchangeResponse.newBuilder()
                 .setInvalid(InvalidToken.newBuilder().setReason(InvalidReason.EXPIRED).build())
                 .build();
         when(authServiceStub.exchangeToken(any())).thenReturn(response);
 
-        assertThatThrownBy(() -> resolver.resolve(new TokenResolutionRequest(OPAQUE_TOKEN, DPOP_PROOF, HTTP_METHOD, HTTP_URI)))
+        assertThatThrownBy(() -> resolver.resolve(new TokenResolutionRequest(OPAQUE_TOKEN, DPOP_PROOF, HTTP_METHOD, HTTP_URI, AUDIENCE)))
                 .isInstanceOf(TokenResolutionException.class);
 
-        verify(tokenCacheService, never()).put(any(), any());
+        verify(tokenCacheService, never()).put(any(), any(), any());
         verifyNoInteractions(dpopProofValidator, dpopReplayGuard);
     }
 
     @Test
     void resolve_propagatesReplayRejection() {
         CachedToken cached = new CachedToken("jwt-value", "jkt-thumbprint", Instant.now().plusSeconds(60));
-        when(tokenCacheService.get(OPAQUE_TOKEN)).thenReturn(Optional.of(cached));
+        when(tokenCacheService.get(OPAQUE_TOKEN, AUDIENCE)).thenReturn(Optional.of(cached));
         when(dpopProofValidator.validate(any())).thenReturn("jti-1");
         doThrow(new RuntimeException("replay")).when(dpopReplayGuard).checkAndRecord("jti-1");
 
-        assertThatThrownBy(() -> resolver.resolve(new TokenResolutionRequest(OPAQUE_TOKEN, DPOP_PROOF, HTTP_METHOD, HTTP_URI)))
+        assertThatThrownBy(() -> resolver.resolve(new TokenResolutionRequest(OPAQUE_TOKEN, DPOP_PROOF, HTTP_METHOD, HTTP_URI, AUDIENCE)))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessage("replay");
     }
