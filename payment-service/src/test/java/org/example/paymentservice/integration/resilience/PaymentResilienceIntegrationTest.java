@@ -62,7 +62,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void riskEngineRejects_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void riskEngineRejects_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-risk-engine/evaluate")
                 .willReturn(WireMock.aResponse()
                         .withHeader("Content-Type", "application/json")
@@ -86,12 +86,12 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isAccepted());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
         assertNoLockForKey(key);
     }
 
     @Test
-    void riskEngineTimeout_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void riskEngineTimeout_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-risk-engine/evaluate")
                 .willReturn(WireMock.aResponse()
                         .withFixedDelay(6000)
@@ -107,12 +107,12 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isAccepted());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
         assertNoLockForKey(key);
     }
 
     @Test
-    void riskEngine5xx_requestAccepted_PaymentFails_andFailureOutboxEmitted() throws Exception {
+    void riskEngine5xx_requestAccepted_PaymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-risk-engine/evaluate")
                 .willReturn(WireMock.aResponse()
                         .withStatus(500)
@@ -128,12 +128,12 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isAccepted());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
         assertNoLockForKey(key);
     }
 
     @Test
-    void riskEngineMalformedJson_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void riskEngineMalformedJson_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-risk-engine/evaluate")
                 .willReturn(WireMock.aResponse()
                         .withHeader("Content-Type", "application/json")
@@ -149,12 +149,12 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
                 .content(objectMapper.writeValueAsString(transferRequest(key))));
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
         assertNoLockForKey(key);
     }
 
     @Test
-    void bankApi5xx_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void bankApi5xx_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-bank/pay")
                 .willReturn(WireMock.aResponse()
                         .withStatus(500)
@@ -170,12 +170,12 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isAccepted());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.DEPOSIT, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.DEPOSIT, 0);
         assertNoLockForKey(key);
     }
 
     @Test
-    void bankApiTimeout_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void bankApiTimeout_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-bank/pay")
                 .willReturn(WireMock.aResponse()
                         .withFixedDelay(4000)
@@ -191,7 +191,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isAccepted());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.DEPOSIT, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.DEPOSIT, 0);
         assertNoLockForKey(key);
     }
 

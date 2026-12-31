@@ -21,7 +21,8 @@ public interface PaymentService {
     void resumeProcessing(UUID paymentId);
 
     /**
-     * Claims a bounded set of stale pending payments for recovery.
+     * Claims a bounded set of stale payments for recovery. Call it outside a transaction, so that the claim is
+     * committed before {@link #resumeProcessing} is called.
      */
     List<UUID> claimStuckPayments(int batchSize);
 }

@@ -109,6 +109,9 @@ sequenceDiagram
         Ledger ->> Redis: Sync Final Balance
     end
     deactivate Ledger
+    DB_L -->> Kafka: Debezium publishes 'transaction.response'
+    Kafka ->> Pay: Consume Ledger Response
+    Pay ->> DB_P: Update Payment (COMPLETED or FAILED)
 ```
 
 ### 2. External Withdrawal (Saga Pattern)
@@ -127,7 +130,7 @@ sequenceDiagram
     Ledger ->> Ledger: Debit User, Credit Pending_Withdrawal
     Ledger ->> Kafka: Publish 'transaction.response'
     Note over Pay, Bank: Phase 2 - Bank Reconciliation
-    Kafka ->> Pay: Consume Ledger Response
+    Kafka ->> Pay: Consume Ledger Response (if rejected: Payment FAILED, bank not called)
     Pay ->> Bank: GET /status/{id}
 
     alt Status = NOT_FOUND

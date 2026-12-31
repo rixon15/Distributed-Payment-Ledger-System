@@ -210,6 +210,7 @@ class PostgresChaosTest {
 
         String message = objectMapper.writeValueAsString(Map.of(
                 "type", "WITHDRAWAL_RESERVE",
+                "status", "POSTED",
                 "referenceId", paymentId.toString()
         ));
 

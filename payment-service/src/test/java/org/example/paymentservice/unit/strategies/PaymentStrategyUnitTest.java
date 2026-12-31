@@ -73,6 +73,18 @@ class PaymentStrategyUnitTest {
     }
 
     @Test
+    void handleFailure_shouldNotTellTheLedgerAboutATransfer() {
+        stubTxAndPaymentSave();
+        Payment payment = samplePayment();
+        payment.setType(PaymentType.TRANSFER);
+
+        strategy.callHandleFailure(payment, "Bank Declined", "DECLINED_BY_BANK");
+
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
+        verifyNoInteractions(outboxService);
+    }
+
+    @Test
     void finalizeStatus_shouldMapAuthorizedToPostedAndSaveExternalId() {
         stubTxAndPaymentSave();
         Payment payment = samplePayment();
@@ -238,7 +250,7 @@ class PaymentStrategyUnitTest {
                 .id(UUID.randomUUID())
                 .userId(UUID.randomUUID())
                 .receiverId(UUID.randomUUID())
-                .type(PaymentType.TRANSFER)
+                .type(PaymentType.WITHDRAWAL)
                 .idempotencyKey("ps-key")
                 .amount(new BigDecimal("99.9900"))
                 .currency(CurrencyType.USD)

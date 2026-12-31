@@ -7,11 +7,9 @@ import org.example.paymentservice.core.exception.DuplicatedRequestException;
 import org.example.paymentservice.core.exception.InvalidTransferException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
 import org.example.paymentservice.dto.PaymentRequest;
-import org.example.paymentservice.dto.event.TransactionStatus;
 import org.example.paymentservice.model.*;
 import org.example.paymentservice.repository.OutboxRepository;
 import org.example.paymentservice.repository.PaymentRepository;
-import org.example.paymentservice.service.OutboxService;
 import org.example.paymentservice.service.PaymentService;
 import org.example.paymentservice.service.RequestLockService;
 import org.example.paymentservice.service.strategy.PaymentStrategy;
@@ -54,7 +52,6 @@ public class PaymentServiceImp implements PaymentService {
     private final OutboxRepository outboxRepository;
     private final ObjectMapper objectMapper;
     private final RequestLockService requestLockService;
-    private final OutboxService outboxService;
 
     private final Map<PaymentType, PaymentStrategy> strategyMap = new EnumMap<>(PaymentType.class);
 
@@ -184,6 +181,13 @@ public class PaymentServiceImp implements PaymentService {
         RiskResponse riskResult = checkRisk(payment.getUserId(), request);
         log.info("Rechecked risk result for payment {}: {}", payment.getId(), riskResult.status());
 
+        // A stuck withdrawal may already be reserved or even paid by the bank, so it can't simply be failed
+        if (riskResult.status() == RiskStatus.MANUAL_REVIEW ||
+                (riskResult.status() == RiskStatus.REJECTED && payment.getType() == PaymentType.WITHDRAWAL)) {
+            handleManualReview(payment, riskResult.reason());
+            return;
+        }
+
         if (riskResult.status() == RiskStatus.REJECTED) {
             handleRiskFailure(payment, riskResult.reason());
             return;
@@ -193,7 +197,8 @@ public class PaymentServiceImp implements PaymentService {
     }
 
     /**
-     * Claims stale pending payments and marks them as RECOVERING.
+     * Claims stale payments and marks them as RECOVERING. The claim must be committed before
+     * {@link #resumeProcessing} runs: that uses its own transaction and would wait forever on the claimed rows.
      */
     @Transactional
     public List<UUID> claimStuckPayments(int batchSize) {
@@ -240,15 +245,14 @@ public class PaymentServiceImp implements PaymentService {
     }
 
     /**
-     * Marks payment as failed due to risk rejection and releases idempotency lock.
+     * Marks payment as failed due to risk rejection and releases idempotency lock. The ledger is not told: it has
+     * not heard of the payment yet.
      */
     private void handleRiskFailure(Payment payment, String reason) {
         tx.executeWithoutResult(_ -> {
             payment.setStatus(PaymentStatus.FAILED);
             payment.setErrorMessage("Risk rejected: " + reason);
             paymentRepository.save(payment);
-
-            outboxService.saveOutboxEvent(payment, TransactionStatus.FAILED, payment.getErrorMessage());
         });
 
         requestLockService.release(payment.getIdempotencyKey());

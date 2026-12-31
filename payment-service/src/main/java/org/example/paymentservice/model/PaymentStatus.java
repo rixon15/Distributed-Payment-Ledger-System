@@ -10,13 +10,13 @@ public enum PaymentStatus {
     AUTHORIZED,
     /** Final failure state. */
     FAILED,
-    /** Fully completed end state. */
+    /** The ledger has posted the payment to Postgres. End state. */
     COMPLETED,
     /** Temporarily claimed by recovery worker. */
     RECOVERING,
     /** Completed as a refund operation. */
     REFUNDED,
-    /** Requires manual handling after risk screening. */
+    /** Requires manual handling: flagged by risk screening, or refused by the ledger after the bank moved money. */
     MANUAL_REVIEW
 }
 

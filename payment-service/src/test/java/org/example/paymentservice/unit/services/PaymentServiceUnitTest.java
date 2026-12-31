@@ -4,7 +4,6 @@ import org.example.paymentservice.core.exception.DuplicatedRequestException;
 import org.example.paymentservice.core.exception.InvalidTransferException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
 import org.example.paymentservice.dto.PaymentRequest;
-import org.example.paymentservice.dto.event.TransactionStatus;
 import org.example.paymentservice.model.CurrencyType;
 import org.example.paymentservice.model.OutboxEvent;
 import org.example.paymentservice.model.Payment;
@@ -12,7 +11,6 @@ import org.example.paymentservice.model.PaymentStatus;
 import org.example.paymentservice.model.PaymentType;
 import org.example.paymentservice.repository.OutboxRepository;
 import org.example.paymentservice.repository.PaymentRepository;
-import org.example.paymentservice.service.OutboxService;
 import org.example.paymentservice.service.RequestLockService;
 import org.example.paymentservice.service.implementation.PaymentServiceImp;
 import org.example.paymentservice.service.strategy.PaymentStrategy;
@@ -22,6 +20,8 @@ import org.example.paymentservice.simulator.riskengine.dto.RiskStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -74,8 +74,6 @@ class PaymentServiceUnitTest {
     @Mock
     private RequestLockService requestLockService;
 
-    @Mock
-    private OutboxService outboxService;
 
     @Mock
     private RestClient.RequestBodyUriSpec requestBodyUriSpec;
@@ -97,8 +95,7 @@ class PaymentServiceUnitTest {
                 tx,
                 outboxRepository,
                 objectMapper,
-                requestLockService,
-                outboxService
+                requestLockService
         );
 
         ReflectionTestUtils.setField(paymentService, "riskEngineUrl", "http://risk-engine");
@@ -113,8 +110,7 @@ class PaymentServiceUnitTest {
                 tx,
                 outboxRepository,
                 objectMapper,
-                requestLockService,
-                outboxService
+                requestLockService
         );
 
         ReflectionTestUtils.setField(service, "riskEngineUrl", "http://risk-engine");
@@ -349,7 +345,7 @@ class PaymentServiceUnitTest {
     }
 
     @Test
-    void processPayment_shouldHandleRejectedRiskByFailingPaymentSavingOutboxAndReleasingLock() {
+    void processPayment_shouldHandleRejectedRiskByFailingPaymentAndReleasingLockWithoutTellingTheLedger() {
         stubTransactions();
         stubTransactionWithoutResult();
         stubStrategySupportMatrix();
@@ -370,11 +366,9 @@ class PaymentServiceUnitTest {
 
         paymentService.processPayment(senderId, request);
 
-        verify(outboxService).saveOutboxEvent(
-                any(Payment.class),
-                eq(TransactionStatus.FAILED),
-                contains("Risk rejected: fraud")
-        );
+        verify(paymentRepository).save(argThat(payment ->
+                payment.getStatus() == PaymentStatus.FAILED && "Risk rejected: fraud".equals(payment.getErrorMessage())));
+        verifyNoInteractions(outboxRepository);
         verify(requestLockService).release("risk-rejected-key");
         verify(transferStrategy, never()).execute(any(), any());
     }
@@ -401,11 +395,9 @@ class PaymentServiceUnitTest {
 
         paymentService.processPayment(senderId, request);
 
-        verify(outboxService).saveOutboxEvent(
-                any(Payment.class),
-                eq(TransactionStatus.FAILED),
-                contains("Risk rejected: Risk Service Unavailable")
-        );
+        verify(paymentRepository).save(argThat(payment ->
+                payment.getStatus() == PaymentStatus.FAILED && "Risk rejected: Risk Service Unavailable".equals(payment.getErrorMessage())));
+        verifyNoInteractions(outboxRepository);
         verify(requestLockService).release("risk-error-key");
         verify(transferStrategy, never()).execute(any(), any());
     }
@@ -512,12 +504,29 @@ class PaymentServiceUnitTest {
 
         paymentService.resumeProcessing(paymentId);
 
-        verify(outboxService).saveOutboxEvent(
-                any(Payment.class),
-                eq(TransactionStatus.FAILED),
-                contains("Risk rejected: retry rejected")
-        );
+        verify(paymentRepository).save(argThat(saved ->
+                saved.getStatus() == PaymentStatus.FAILED && "Risk rejected: retry rejected".equals(saved.getErrorMessage())));
+        verifyNoInteractions(outboxRepository);
         verify(requestLockService).release("resume-risk-reject");
+        verify(transferStrategy, never()).execute(any(), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"TRANSFER, MANUAL_REVIEW", "WITHDRAWAL, MANUAL_REVIEW", "WITHDRAWAL, REJECTED"})
+    void resumeProcessing_shouldHoldPaymentForReview(PaymentType type, RiskStatus riskStatus) {
+        stubRiskResponse(new RiskResponse(riskStatus, "look at this"));
+
+        UUID paymentId = UUID.randomUUID();
+        Payment payment = resumableTransferPayment(paymentId, PaymentStatus.RECOVERING, "resume-review");
+        payment.setType(type);
+
+        when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
+        when(transferStrategy.supports(type)).thenReturn(true);
+        when(objectMapper.writeValueAsString(any(Payment.class))).thenReturn("{}");
+
+        paymentService.resumeProcessing(paymentId);
+
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.MANUAL_REVIEW);
         verify(transferStrategy, never()).execute(any(), any());
     }
 
@@ -537,7 +546,6 @@ class PaymentServiceUnitTest {
         verify(transferStrategy).supports(PaymentType.TRANSFER);
         verify(transferStrategy).execute(eq(payment), any(PaymentRequest.class));
         verify(requestLockService, never()).release(anyString());
-        verify(outboxService, never()).saveOutboxEvent(any(), any(), anyString());
     }
 
     @Test
@@ -552,8 +560,7 @@ class PaymentServiceUnitTest {
                 tx,
                 outboxRepository,
                 objectMapper,
-                requestLockService,
-                outboxService
+                requestLockService
         );
 
         ReflectionTestUtils.setField(service, "riskEngineUrl", "http://risk-engine");

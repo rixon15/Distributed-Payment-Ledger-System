@@ -88,6 +88,26 @@ class DepositBoundaryIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void failedPayment_deposit_isRejectedValidation_andNoMutation() {
+        BigDecimal originalBalance = accountBalance(userId, CurrencyType.USD);
+
+        TransactionInitiatedEvent event = depositEvent(
+                UUID.randomUUID(),
+                userId,
+                new BigDecimal("10.0000"),
+                CurrencyType.USD,
+                TransactionStatus.FAILED
+        );
+
+        publishTransactionRequest(event);
+        awaitTerminalState(event.referenceId(), WAIT_TIMEOUT);
+
+        assertTransactionStatus(event.referenceId(), TransactionStatus.REJECTED_VALIDATION, TransactionType.DEPOSIT);
+        assertNoPostingsForReference(event.referenceId());
+        assertThat(accountBalance(userId, CurrencyType.USD)).isEqualByComparingTo(originalBalance);
+    }
+
+    @Test
     void ZeroAmount_deposit_isRejectedValidation_andNoMutation() {
         BigDecimal originalBalance = accountBalance(userId, CurrencyType.USD);
 
@@ -277,6 +297,16 @@ class DepositBoundaryIntegrationTest extends AbstractIntegrationTest {
             BigDecimal amount,
             CurrencyType currencyType
     ) {
+        return depositEvent(referenceId, accountId, amount, currencyType, TransactionStatus.POSTED);
+    }
+
+    private TransactionInitiatedEvent depositEvent(
+            UUID referenceId,
+            UUID accountId,
+            BigDecimal amount,
+            CurrencyType currencyType,
+            TransactionStatus payloadStatus
+    ) {
         return new TransactionInitiatedEvent(
                 UUID.randomUUID(),
                 TransactionType.DEPOSIT,
@@ -287,7 +317,7 @@ class DepositBoundaryIntegrationTest extends AbstractIntegrationTest {
                         accountId,
                         amount,
                         currencyType,
-                        TransactionStatus.PENDING,
+                        payloadStatus,
                         "Test transaction",
                         Instant.now(),
                         null

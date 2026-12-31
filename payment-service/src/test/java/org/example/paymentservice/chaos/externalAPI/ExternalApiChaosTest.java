@@ -110,7 +110,7 @@ class ExternalApiChaosTest {
     }
 
     @Test
-    void riskEngineTimeout_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void riskEngineTimeout_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-risk-engine/evaluate")
                 .willReturn(WireMock.aResponse()
                         .withFixedDelay(6000)
@@ -126,13 +126,13 @@ class ExternalApiChaosTest {
                 .andExpect(status().isAccepted());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
         assertNoLockForKey(key);
 
     }
 
     @Test
-    void riskEngineGarbageResponse_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void riskEngineGarbageResponse_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-risk-engine/evaluate")
                 .willReturn(WireMock.aResponse()
                         .withHeader("Content-Type", "text/plain")
@@ -149,12 +149,12 @@ class ExternalApiChaosTest {
                 .andExpect(status().isAccepted());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
         assertNoLockForKey(key);
     }
 
     @Test
-    void bankApiTimeout_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void bankApiTimeout_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-bank/pay")
                 .willReturn(WireMock.aResponse()
                         .withFixedDelay(4000)
@@ -170,12 +170,12 @@ class ExternalApiChaosTest {
                 .andExpect(status().isAccepted());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
         assertNoLockForKey(key);
     }
 
     @Test
-    void bankApiGarbageResponse_requestAccepted_paymentFails_andFailureOutboxEmitted() throws Exception {
+    void bankApiGarbageResponse_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-bank/pay")
                 .willReturn(WireMock.aResponse()
                         .withHeader("Content-Type", "text/plain")
@@ -192,7 +192,7 @@ class ExternalApiChaosTest {
                 .andExpect(status().isAccepted());
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
-        assertOutboxPayloadStatusBySenderAndType(senderId, PaymentType.TRANSFER, "FAILED", 1);
+        assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
         assertNoLockForKey(key);
     }
 
@@ -238,19 +238,17 @@ class ExternalApiChaosTest {
         }
     }
 
-    private void assertOutboxPayloadStatusBySenderAndType(UUID senderId, PaymentType type, String expectedStatus, int expectedCount) {
+    private void assertOutboxCountBySenderAndType(UUID senderId, PaymentType type, int expectedCount) {
         Integer count = jdbcTemplate.queryForObject(
                 """
                         SELECT COUNT(*)
                         FROM outbox_events
                         WHERE aggregate_id = ?
                           AND event_type = ?
-                          AND payload->'payload'->>'status' = ?
                         """,
                 Integer.class,
                 senderId.toString(),
-                type.name(),
-                expectedStatus
+                type.name()
         );
 
         assertThat(count).isEqualTo(expectedCount);

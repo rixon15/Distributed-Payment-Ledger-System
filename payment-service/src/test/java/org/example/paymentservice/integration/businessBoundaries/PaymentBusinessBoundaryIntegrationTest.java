@@ -202,7 +202,7 @@ class PaymentBusinessBoundaryIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void riskEngineRejects_paymentFailsSynchronously_andFailureOutboxEventEmitted() throws Exception {
+    void riskEngineRejects_paymentFailsSynchronously_andLedgerIsNotTold() throws Exception {
         String idempotencyKey = "risk-reject-key-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
@@ -231,7 +231,7 @@ class PaymentBusinessBoundaryIntegrationTest extends AbstractIntegrationTest {
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().is2xxSuccessful());
 
-        assertOutboxCount(1);
+        assertOutboxCount(0);
     }
 
 }

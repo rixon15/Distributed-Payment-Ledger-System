@@ -120,7 +120,7 @@ class DepositStrategyUnitTest {
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
         assertThat(payment.getErrorMessage()).isEqualTo("Bank Declined: INSUFFICIENT_FUNDS");
         verify(paymentRepository).save(payment);
-        verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "INSUFFICIENT_FUNDS");
+        verifyNoInteractions(outboxService);
     }
 
     @Test
@@ -142,7 +142,7 @@ class DepositStrategyUnitTest {
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
         assertThat(payment.getErrorMessage()).isEqualTo("Bank API returned null response");
         verify(paymentRepository).save(payment);
-        verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "Failed to reach bank service");
+        verifyNoInteractions(outboxService);
     }
 
     @Test
@@ -163,7 +163,7 @@ class DepositStrategyUnitTest {
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
         assertThat(payment.getErrorMessage()).startsWith("Bank Service Unavailable:");
         verify(paymentRepository).save(payment);
-        verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "Failed to reach bank service");
+        verifyNoInteractions(outboxService);
     }
 
     private void stubTxAndPaymentSave() {
