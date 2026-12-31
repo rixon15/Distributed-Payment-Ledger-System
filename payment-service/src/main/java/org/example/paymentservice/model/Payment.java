@@ -8,9 +8,12 @@ import lombok.NoArgsConstructor;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.hibernate.annotations.CreationTimestamp;
 import org.hibernate.annotations.UpdateTimestamp;
+import org.springframework.data.domain.DomainEvents;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.Collection;
+import java.util.List;
 import java.util.UUID;
 
 
@@ -92,6 +95,14 @@ public class Payment {
     /** Optimistic version used during concurrent updates. */
     @Version
     private Long version;
+
+    /**
+     * Called by Spring Data on every {@code save}, so no code path can settle a payment without announcing it.
+     */
+    @DomainEvents
+    Collection<PaymentSettledEvent> domainEvents() {
+        return status.isSettled() ? List.of(new PaymentSettledEvent(id)) : List.of();
+    }
 
     /**
      * Reconstructs a request-like object from persisted payment state.

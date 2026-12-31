@@ -167,6 +167,8 @@ class PostgresChaosTest {
         registry.add("spring.kafka.bootstrap-servers", KAFKA_CONTAINER::getBootstrapServers);
         registry.add("spring.kafka.consumer.group-id",
                 () -> "chaos-test-" + UUID.randomUUID());
+        // Nothing listens there: this test needs no Redis, and must not find the one of a local docker compose
+        registry.add("spring.data.redis.port", () -> "1");
         // The test profile's 500ms is for tests of a slow bank. Here it could cut off the first call of a busy JVM, and
         // the payment would then rightly stay PENDING until the recovery job.
         registry.add("app.rest-client.read-timeout-ms", () -> "3000");

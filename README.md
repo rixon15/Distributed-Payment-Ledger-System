@@ -93,8 +93,7 @@ sequenceDiagram
     Pay ->> Risk: POST /evaluate
     Risk -->> Pay: 200 OK (APPROVED)
     Pay ->> DB_P: Save Payment (AUTHORIZED) & Outbox Event
-    Pay -->> GW: payment id, pending
-    deactivate Pay
+    Note over GW, Pay: Waits up to max_wait_ms, then answers "pending"
     DB_P -->> Kafka: Debezium publishes 'transaction.request'
     Kafka ->> Ledger: Consume (Parallel)
     activate Ledger
@@ -112,6 +111,8 @@ sequenceDiagram
     DB_L -->> Kafka: Debezium publishes 'transaction.response'
     Kafka ->> Pay: Consume Ledger Response
     Pay ->> DB_P: Update Payment (COMPLETED or FAILED)
+    Pay ->> Redis: Pub/Sub wake-up for the instance whose caller waits
+    Pay -->> GW: Result, read from the Payment DB
 ```
 
 ### 2. External Withdrawal (Saga Pattern)

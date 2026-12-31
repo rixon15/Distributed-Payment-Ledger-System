@@ -17,6 +17,14 @@ public enum PaymentStatus {
     /** Completed as a refund operation. */
     REFUNDED,
     /** Requires manual handling: flagged by risk screening, or refused by the ledger after the bank moved money. */
-    MANUAL_REVIEW
+    MANUAL_REVIEW;
+
+    /** Whether the payment stays in this state unless a person or a later refund changes it. */
+    public boolean isSettled() {
+        return switch (this) {
+            case COMPLETED, FAILED, REFUNDED, MANUAL_REVIEW -> true;
+            case PENDING, AUTHORIZED, RECOVERING -> false;
+        };
+    }
 }
 

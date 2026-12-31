@@ -40,7 +40,8 @@ enum FailureReason {
 //   idempotency_key  1 to 255 visible ASCII characters, unique per user. Repeating a request with its key returns the
 //                    existing payment; using the key for a different request is FAILED_PRECONDITION.
 //   amount           plain decimal, above zero, at most 4 decimals.
-//   max_wait_ms      how long the caller is willing to wait for a final result. May differ between repeats.
+//   max_wait_ms      how long to wait for a final result before answering "pending"; 0 = don't wait, at most 5000 is
+//                    used. Never outlasts the call's deadline. May differ between repeats.
 message SubmitTransferRequest {
   string receiver_id = 1;
   string idempotency_key = 2;

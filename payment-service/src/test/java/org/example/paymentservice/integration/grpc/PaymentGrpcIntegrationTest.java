@@ -19,6 +19,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.MetadataUtils;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
+import org.awaitility.Awaitility;
 import org.example.grpc.common.CurrencyType;
 import org.example.grpc.common.Money;
 import org.example.grpc.payment.*;
@@ -36,17 +37,23 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.grpc.server.lifecycle.GrpcServerLifecycle;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
@@ -69,6 +76,10 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
     private GrpcServerLifecycle grpcServer;
     @Autowired
     private JdbcTemplate jdbcTemplate;
+    @Autowired
+    private KafkaTemplate<String, String> kafkaTemplate;
+    @Autowired
+    private RedisMessageListenerContainer subscription;
 
     @RegisterExtension
     static WireMockExtension wireMock = WireMockExtension.newInstance()
@@ -88,6 +99,7 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
     void setUp() {
         jdbcTemplate.execute("TRUNCATE TABLE outbox_events, payments CASCADE");
         channel = ManagedChannelBuilder.forAddress("localhost", grpcServer.getPort()).usePlaintext().build();
+        Awaitility.await().until(subscription::isListening);
         stubRisk("APPROVED");
         wireMock.stubFor(WireMock.post("/mock-bank/pay").willReturn(okJson("""
                 {"transactionId": "3f8c2e4a-9b6d-4d91-8c7a-2f5b1e0d6a3f", "status": "APPROVED", "reasonCode": "SUCCESS"}
@@ -144,6 +156,41 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void waitingCallersGetTheLedgersResultAsSoonAsItIsThere() throws Exception {
+        SubmitTransferRequest request = transfer("key-1", "10", RECEIVER).toBuilder().setMaxWaitMs(5000).build();
+
+        try (ExecutorService callers = Executors.newFixedThreadPool(2)) {
+            long start = System.nanoTime();
+            Future<SubmitPaymentResponse> first = callers.submit(() -> stub(caller).submitTransfer(request));
+            UUID paymentId = awaitAuthorizedPayment();
+            Future<SubmitPaymentResponse> retry = callers.submit(() -> stub(caller).submitTransfer(request));
+
+            publishTransferResult(paymentId, "REJECTED_NSF", "NSF");
+
+            TerminalResult expected = TerminalResult.newBuilder().setTransactionId(paymentId.toString())
+                    .setStatus(PaymentStatus.FAILED).setFailureReason(FailureReason.INSUFFICIENT_FUNDS).build();
+            assertThat(first.get().getTerminal()).isEqualTo(expected);
+            assertThat(retry.get().getTerminal()).isEqualTo(expected);
+            // Woken up, not found when the 5 seconds were over
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(4));
+        }
+    }
+
+    @Test
+    void waitEndsWithPending_afterMaxWaitOrJustBeforeTheDeadline() throws Exception {
+        SubmitTransferRequest request = transfer("key-1", "10", RECEIVER);
+        stub(caller).submitTransfer(request); // so that the calls below only wait
+
+        long start = System.nanoTime();
+        assertThat(stub(caller).submitTransfer(request.toBuilder().setMaxWaitMs(700).build()).hasPending()).isTrue();
+        assertThat(Duration.ofNanos(System.nanoTime() - start))
+                .isBetween(Duration.ofMillis(700), Duration.ofMillis(3000));
+
+        assertThat(stub(caller).withDeadlineAfter(1500, TimeUnit.MILLISECONDS)
+                .submitTransfer(request.toBuilder().setMaxWaitMs(5000).build()).hasPending()).isTrue();
+    }
+
+    @Test
     void riskRefusalIsFinal_andDoesNotSayWhy() throws Exception {
         stubRisk("REJECTED");
 
@@ -181,6 +228,7 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
         assertRefused(transfer("", "10", RECEIVER));
         assertRefused(transfer("two\nlines", "10", RECEIVER));
         assertRefused(transfer("k".repeat(256), "10", RECEIVER));
+        assertRefused(transfer("key-1", "10", RECEIVER).toBuilder().setMaxWaitMs(-1).build());
         assertRefused(transfer("key-1", "10", ""));
         assertRefused(transfer("key-1", "10", "1-1-1-1-1"));
         assertRefused(transfer("key-1", "10", caller.toString()));
@@ -197,6 +245,18 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
         String ledgerToken = token(caller, "ledger-service");
         assertThat(failureOf(() -> stub(ledgerToken).submitTransfer(request))).isEqualTo(Status.Code.UNAUTHENTICATED);
         assertPaymentCount(0);
+    }
+
+    private UUID awaitAuthorizedPayment() {
+        return Awaitility.await().atMost(Duration.ofSeconds(3)).pollInterval(Duration.ofMillis(50)).until(
+                () -> jdbcTemplate.queryForList("SELECT id FROM payments WHERE status = 'AUTHORIZED'", UUID.class),
+                ids -> ids.size() == 1).getFirst();
+    }
+
+    private void publishTransferResult(UUID paymentId, String status, String reasonCode) throws Exception {
+        kafkaTemplate.send("transaction.response", paymentId.toString(), """
+                {"referenceId": "%s", "type": "TRANSFER", "status": "%s", "reasonCode": "%s"}
+                """.formatted(paymentId, status, reasonCode)).get();
     }
 
     private void assertRefused(SubmitTransferRequest request) {

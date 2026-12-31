@@ -1,6 +1,8 @@
 package org.example.paymentservice.grpc;
 
 import com.google.protobuf.Timestamp;
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
@@ -12,13 +14,19 @@ import org.example.grpcauth.GrpcAuthContext;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.Payment;
 import org.example.paymentservice.model.PaymentType;
+import org.example.paymentservice.service.PaymentResultWaiter;
 import org.example.paymentservice.service.PaymentService;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /**
@@ -38,22 +46,31 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
     private static final Pattern UUID_FORMAT =
             Pattern.compile("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
 
+    /** Kept back from the caller's deadline, so that "pending" still reaches it in time. */
+    private static final Duration DEADLINE_MARGIN = Duration.ofMillis(200);
+
     private final PaymentService paymentService;
+    private final PaymentResultWaiter resultWaiter;
+
+    @Value("${app.payments.max-wait}")
+    private Duration longestWait;
 
     @Override
     public void submitTransfer(SubmitTransferRequest request, StreamObserver<SubmitPaymentResponse> responseObserver) {
         submit(PaymentType.TRANSFER, uuid(request.getReceiverId(), "receiver_id"), request.getIdempotencyKey(),
-                request.getAmount(), responseObserver);
+                request.getAmount(), request.getMaxWaitMs(), responseObserver);
     }
 
     @Override
     public void submitDeposit(SubmitDepositRequest request, StreamObserver<SubmitPaymentResponse> responseObserver) {
-        submit(PaymentType.DEPOSIT, null, request.getIdempotencyKey(), request.getAmount(), responseObserver);
+        submit(PaymentType.DEPOSIT, null, request.getIdempotencyKey(), request.getAmount(), request.getMaxWaitMs(),
+                responseObserver);
     }
 
     @Override
     public void submitWithdrawal(SubmitWithdrawalRequest request, StreamObserver<SubmitPaymentResponse> responseObserver) {
-        submit(PaymentType.WITHDRAWAL, null, request.getIdempotencyKey(), request.getAmount(), responseObserver);
+        submit(PaymentType.WITHDRAWAL, null, request.getIdempotencyKey(), request.getAmount(), request.getMaxWaitMs(),
+                responseObserver);
     }
 
     @Override
@@ -77,8 +94,14 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
         responseObserver.onCompleted();
     }
 
-    private void submit(PaymentType type, UUID receiverId, String idempotencyKey, Money money,
+    private void submit(PaymentType type, UUID receiverId, String idempotencyKey, Money money, int maxWaitMs,
                         StreamObserver<SubmitPaymentResponse> responseObserver) {
+        // Counted from here: the risk check and the bank use up part of the caller's patience
+        long start = System.nanoTime();
+
+        if (maxWaitMs < 0) {
+            throw invalid("max_wait_ms must not be negative");
+        }
         if (!IDEMPOTENCY_KEY.matcher(idempotencyKey).matches()) {
             throw invalid("idempotency_key must be 1 to 255 visible ASCII characters");
         }
@@ -86,8 +109,23 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
         Payment payment = paymentService.processPayment(callerId(),
                 new PaymentRequest(receiverId, idempotencyKey, type, amount(money), currency(money)));
 
+        Duration wait = Duration.ofMillis(maxWaitMs).minusNanos(System.nanoTime() - start);
+        payment = resultWaiter.await(payment, shortest(wait, longestWait, timeUntilDeadline()));
+
         responseObserver.onNext(toResponse(payment));
         responseObserver.onCompleted();
+    }
+
+    private Duration timeUntilDeadline() {
+        Deadline deadline = Context.current().getDeadline();
+
+        return deadline == null
+                ? longestWait
+                : Duration.ofNanos(deadline.timeRemaining(TimeUnit.NANOSECONDS)).minus(DEADLINE_MARGIN);
+    }
+
+    private static Duration shortest(Duration... durations) {
+        return Collections.min(List.of(durations));
     }
 
     private static SubmitPaymentResponse toResponse(Payment payment) {
