@@ -154,7 +154,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void bankApi5xx_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
+    void bankApi5xx_requestAccepted_paymentStaysPending_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-bank/pay")
                 .willReturn(WireMock.aResponse()
                         .withStatus(500)
@@ -169,13 +169,13 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
                         .content(objectMapper.writeValueAsString(depositRequest(key))))
                 .andExpect(status().isAccepted());
 
-        awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
+        awaitPaymentStatusByIdempotencyKey(key, "PENDING", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.DEPOSIT, 0);
         assertNoLockForKey(key);
     }
 
     @Test
-    void bankApiTimeout_requestAccepted_paymentFails_andLedgerIsNotTold() throws Exception {
+    void bankApiTimeout_requestAccepted_paymentStaysPending_andLedgerIsNotTold() throws Exception {
         wireMock.stubFor(WireMock.post("/mock-bank/pay")
                 .willReturn(WireMock.aResponse()
                         .withFixedDelay(4000)
@@ -190,7 +190,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
                         .content(objectMapper.writeValueAsString(depositRequest(key))))
                 .andExpect(status().isAccepted());
 
-        awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
+        awaitPaymentStatusByIdempotencyKey(key, "PENDING", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.DEPOSIT, 0);
         assertNoLockForKey(key);
     }

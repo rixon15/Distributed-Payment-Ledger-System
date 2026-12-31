@@ -100,7 +100,7 @@ public abstract class PaymentStrategy {
             }
             case DECLINED -> {
                 log.warn("Bank Status DECLINED: Failing payment {}", payment.getId());
-                handleFailure(payment, "Bank Declined", bankResult.reasonCode());
+                handleFailure(payment, "Bank Declined: " + bankResult.reasonCode(), bankResult.reasonCode());
             }
             case PENDING ->
                     log.info("Bank Status PENDING: No action taken for {}. Will retry inquiry.", payment.getId());
@@ -124,10 +124,41 @@ public abstract class PaymentStrategy {
         reconcileWithBank(payment, bankResult, bankUrl, 0);
     }
 
+    /**
+     * Continues a payment whose bank step has started: finds out what the bank did, and asks it to pay only if it has
+     * never heard of the payment. Any failure leaves the payment for the next recovery run.
+     */
+    protected void askBankForOutcome(Payment payment, String bankUrl) {
+        try {
+            BankPaymentResponse outcome = restClient.get()
+                    .uri(bankUrl + "/status/" + payment.getId())
+                    .retrieve()
+                    .body(BankPaymentResponse.class);
+
+            reconcileWithBank(payment, outcome, bankUrl);
+        } catch (Exception e) {
+            log.error("Reconciliation inquiry failed for payment {}. Retrying later.", payment.getId(), e);
+        }
+    }
+
+    /**
+     * The user's account or card as the bank knows it.
+     */
+    protected String bankAccountOf(Payment payment) {
+        return "EXT-ACCT-" + payment.getUserId();
+    }
+
+    /**
+     * Asks the bank to move the money. Repeating this is safe, because the payment id identifies it.
+     */
+    protected void requestBankPayment(Payment payment, String bankUrl) {
+        executeNewPayment(payment, bankUrl, 1);
+    }
+
     private void executeNewPayment(Payment payment, String bankUrl, int retryCount) {
         BankPaymentRequest bankRequest = new BankPaymentRequest(
                 payment.getId(),
-                "EXT-ACCT-" + payment.getUserId(),
+                bankAccountOf(payment),
                 payment.getAmount(),
                 payment.getCurrency().getCode()
         );

@@ -17,7 +17,7 @@ CREATE TABLE payments
     amount                  DECIMAL(19, 4)              NOT NULL,
     currency                VARCHAR(3)                  NOT NULL,
     status                  VARCHAR(255)                NOT NULL,
-    funds_reserved          BOOLEAN                     NOT NULL DEFAULT FALSE,
+    bank_step_started       BOOLEAN                     NOT NULL DEFAULT FALSE,
     external_transaction_id VARCHAR(255),
     error_message           VARCHAR(255),
     created_at              TIMESTAMP WITHOUT TIME ZONE NOT NULL,

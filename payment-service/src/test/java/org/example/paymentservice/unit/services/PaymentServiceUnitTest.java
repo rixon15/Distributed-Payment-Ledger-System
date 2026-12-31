@@ -404,6 +404,7 @@ class PaymentServiceUnitTest {
 
     @Test
     void processPayment_shouldHandleManualReview() {
+        stubTransactionWithoutResult();
         stubTransactions();
         stubStrategySupportMatrix();
         stubRiskResponse(new RiskResponse(RiskStatus.MANUAL_REVIEW, "needs review"));
@@ -514,6 +515,7 @@ class PaymentServiceUnitTest {
     @ParameterizedTest
     @CsvSource({"TRANSFER, MANUAL_REVIEW", "WITHDRAWAL, MANUAL_REVIEW", "WITHDRAWAL, REJECTED"})
     void resumeProcessing_shouldHoldPaymentForReview(PaymentType type, RiskStatus riskStatus) {
+        stubTransactionWithoutResult();
         stubRiskResponse(new RiskResponse(riskStatus, "look at this"));
 
         UUID paymentId = UUID.randomUUID();

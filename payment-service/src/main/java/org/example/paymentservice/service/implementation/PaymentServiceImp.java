@@ -19,7 +19,6 @@ import org.example.paymentservice.simulator.riskengine.dto.RiskStatus;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
@@ -156,10 +155,10 @@ public class PaymentServiceImp implements PaymentService {
     }
 
     /**
-     * Retries processing for payments marked as recoverable.
+     * Retries processing for payments marked as recoverable. Deliberately not transactional: what is saved before a
+     * bank call must be committed before it, and no connection should be held while waiting for the bank.
      */
     @Override
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void resumeProcessing(UUID paymentId) {
 
         Payment payment = paymentRepository.findById(paymentId)
@@ -179,7 +178,7 @@ public class PaymentServiceImp implements PaymentService {
                 .orElseThrow(() -> new UnsupportedOperationException("Strategy not supported"));
 
         // The bank may have paid already, so it is too late for a risk decision
-        if (payment.isFundsReserved()) {
+        if (payment.isBankStepStarted()) {
             strategy.execute(payment, request);
             return;
         }
@@ -204,7 +203,7 @@ public class PaymentServiceImp implements PaymentService {
 
     /**
      * Claims stale payments and marks them as RECOVERING. The claim must be committed before
-     * {@link #resumeProcessing} runs: that uses its own transaction and would wait forever on the claimed rows.
+     * {@link #resumeProcessing} runs: that uses its own transactions and would wait forever on the claimed rows.
      */
     @Transactional
     public List<UUID> claimStuckPayments(int batchSize) {
@@ -270,20 +269,22 @@ public class PaymentServiceImp implements PaymentService {
     private void handleManualReview(Payment payment, String reason) {
         log.warn("Payment {} flagged for MANUAL REVIEW: {}", payment.getId(), reason);
 
-        payment.setStatus(PaymentStatus.MANUAL_REVIEW);
-        payment.setErrorMessage(reason);
-        payment.setUpdatedAt(LocalDateTime.now());
-        paymentRepository.save(payment);
+        tx.executeWithoutResult(_ -> {
+            payment.setStatus(PaymentStatus.MANUAL_REVIEW);
+            payment.setErrorMessage(reason);
+            payment.setUpdatedAt(LocalDateTime.now());
+            paymentRepository.save(payment);
 
-        //TODO: implement a way to handle the payments manually
-        outboxRepository.save(
-                OutboxEvent.builder()
-                        .aggregateId(payment.getId().toString())
-                        .eventType(payment.getType())
-                        .payload(objectMapper.writeValueAsString(payment))
-                        .createdAt(Instant.now())
-                        .build()
-        );
+            //TODO: implement a way to handle the payments manually
+            outboxRepository.save(
+                    OutboxEvent.builder()
+                            .aggregateId(payment.getId().toString())
+                            .eventType(payment.getType())
+                            .payload(objectMapper.writeValueAsString(payment))
+                            .createdAt(Instant.now())
+                            .build()
+            );
+        });
     }
 
 }

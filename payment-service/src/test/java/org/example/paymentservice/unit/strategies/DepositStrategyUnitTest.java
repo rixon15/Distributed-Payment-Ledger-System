@@ -17,7 +17,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.http.MediaType;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 import tools.jackson.databind.ObjectMapper;
@@ -86,7 +85,6 @@ class DepositStrategyUnitTest {
 
         when(restClient.post()).thenReturn(requestBodyUriSpec);
         when(requestBodyUriSpec.uri("http://mock-bank/pay")).thenReturn(requestBodySpec);
-        when(requestBodySpec.contentType(MediaType.APPLICATION_JSON)).thenReturn(requestBodySpec);
         when(requestBodySpec.body(any(BankPaymentRequest.class))).thenReturn(requestBodySpec);
         when(requestBodySpec.retrieve()).thenReturn(responseSpec);
         when(responseSpec.body(BankPaymentResponse.class)).thenReturn(response);
@@ -95,7 +93,7 @@ class DepositStrategyUnitTest {
 
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.AUTHORIZED);
         assertThat(payment.getExternalTransactionId()).isEqualTo(bankTxId.toString());
-        verify(paymentRepository).save(payment);
+        assertThat(payment.isBankStepStarted()).isTrue();
         verify(outboxService).saveOutboxEvent(payment, TransactionStatus.POSTED, null);
     }
 
@@ -110,7 +108,6 @@ class DepositStrategyUnitTest {
 
         when(restClient.post()).thenReturn(requestBodyUriSpec);
         when(requestBodyUriSpec.uri("http://mock-bank/pay")).thenReturn(requestBodySpec);
-        when(requestBodySpec.contentType(MediaType.APPLICATION_JSON)).thenReturn(requestBodySpec);
         when(requestBodySpec.body(any(BankPaymentRequest.class))).thenReturn(requestBodySpec);
         when(requestBodySpec.retrieve()).thenReturn(responseSpec);
         when(responseSpec.body(BankPaymentResponse.class)).thenReturn(response);
@@ -119,50 +116,46 @@ class DepositStrategyUnitTest {
 
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
         assertThat(payment.getErrorMessage()).isEqualTo("Bank Declined: INSUFFICIENT_FUNDS");
-        verify(paymentRepository).save(payment);
+        assertThat(payment.isBankStepStarted()).isTrue();
         verifyNoInteractions(outboxService);
     }
 
     @Test
-    void execute_shouldFail_whenBankResponseIsNull() {
-        stubTxAndPaymentSave();
+    void execute_shouldStayPending_whenBankResponseIsNull() {
+        when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         Payment payment = samplePayment();
         PaymentRequest request = sampleDepositRequest("25.0000", "USD");
 
         when(restClient.post()).thenReturn(requestBodyUriSpec);
         when(requestBodyUriSpec.uri("http://mock-bank/pay")).thenReturn(requestBodySpec);
-        when(requestBodySpec.contentType(MediaType.APPLICATION_JSON)).thenReturn(requestBodySpec);
         when(requestBodySpec.body(any(BankPaymentRequest.class))).thenReturn(requestBodySpec);
         when(requestBodySpec.retrieve()).thenReturn(responseSpec);
         when(responseSpec.body(BankPaymentResponse.class)).thenReturn(null);
 
         strategy.execute(payment, request);
 
-        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).isEqualTo("Bank API returned null response");
-        verify(paymentRepository).save(payment);
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
+        assertThat(payment.isBankStepStarted()).isTrue();
         verifyNoInteractions(outboxService);
     }
 
     @Test
-    void execute_shouldFail_whenBankApiThrowsException() {
-        stubTxAndPaymentSave();
+    void execute_shouldStayPending_whenBankApiThrowsException() {
+        when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
         Payment payment = samplePayment();
         PaymentRequest request = sampleDepositRequest("25.0000", "USD");
 
         when(restClient.post()).thenReturn(requestBodyUriSpec);
         when(requestBodyUriSpec.uri("http://mock-bank/pay")).thenReturn(requestBodySpec);
-        when(requestBodySpec.contentType(MediaType.APPLICATION_JSON)).thenReturn(requestBodySpec);
         when(requestBodySpec.body(any(BankPaymentRequest.class))).thenReturn(requestBodySpec);
         when(requestBodySpec.retrieve()).thenThrow(new RuntimeException("bank down"));
 
         strategy.execute(payment, request);
 
-        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).startsWith("Bank Service Unavailable:");
-        verify(paymentRepository).save(payment);
+        assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PENDING);
+        assertThat(payment.isBankStepStarted()).isTrue();
         verifyNoInteractions(outboxService);
     }
 

@@ -158,7 +158,7 @@ class PaymentStrategyUnitTest {
         strategy.callReconcileWithBank(payment, response, "http://mock-bank", 0);
 
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).isEqualTo("Bank Declined");
+        assertThat(payment.getErrorMessage()).isEqualTo("Bank Declined: LIMIT_EXCEEDED");
         verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "LIMIT_EXCEEDED");
     }
 

@@ -103,7 +103,7 @@ public class LedgerEventListener {
         }
 
         // Committed before the bank is called, so that recovery knows to continue there if we crash
-        payment.setFundsReserved(true);
+        payment.setBankStepStarted(true);
         payment = paymentRepository.save(payment);
 
         log.info("Ledger confirmed WITHDRAWAL_RESERVE. Calling bank for payment: {}", paymentId);

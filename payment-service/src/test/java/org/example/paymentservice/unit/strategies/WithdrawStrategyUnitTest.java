@@ -119,7 +119,7 @@ class WithdrawStrategyUnitTest {
         strategy.reconcilePaymentWithBank(payment);
 
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.FAILED);
-        assertThat(payment.getErrorMessage()).isEqualTo("Bank Declined");
+        assertThat(payment.getErrorMessage()).isEqualTo("Bank Declined: INSUFFICIENT_FUNDS");
         verify(outboxService).saveOutboxEvent(payment, TransactionStatus.FAILED, "INSUFFICIENT_FUNDS");
     }
 
@@ -153,7 +153,7 @@ class WithdrawStrategyUnitTest {
     void execute_shouldContinueWithTheBankWhenFundsAreReserved() {
         stubTxAndPaymentSave();
         Payment payment = samplePayment();
-        payment.setFundsReserved(true);
+        payment.setBankStepStarted(true);
         stubBankStatusGet(payment.getId().toString(),
                 new BankPaymentResponse(UUID.randomUUID(), BankPaymentStatus.APPROVED, "OK"));
 

@@ -1,8 +1,10 @@
 package org.example.paymentservice.integration.ledgerresult;
 
+import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import org.awaitility.Awaitility;
+import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.integration.base.AbstractIntegrationTest;
 import org.example.paymentservice.model.CurrencyType;
 import org.example.paymentservice.model.Payment;
@@ -10,11 +12,13 @@ import org.example.paymentservice.model.PaymentStatus;
 import org.example.paymentservice.model.PaymentType;
 import org.example.paymentservice.repository.PaymentRepository;
 import org.example.paymentservice.scheduler.PaymentRecoveryScheduler;
+import org.example.paymentservice.service.PaymentService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.TransientDataAccessResourceException;
@@ -29,6 +33,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
@@ -49,6 +54,8 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
 
     @MockitoSpyBean
     private PaymentRepository paymentRepository;
+    @Autowired
+    private PaymentService paymentService;
     @Autowired
     private PaymentRecoveryScheduler recoveryScheduler;
     @Autowired
@@ -145,6 +152,64 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
         assertPaidByRecoveryOnceTheBankAnswers();
     }
 
+    static Stream<ResponseDefinitionBuilder> unclearAnswersToAPay() {
+        return Stream.of(
+                serverError(),
+                bankApproved().withFixedDelay(3_500), // charged, but we stopped waiting
+                okJson("{\"status\": \"PENDING\", \"reasonCode\": \"WAIT\"}")
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("unclearAnswersToAPay")
+    void depositWithoutAClearAnswer_isCreditedOnceTheBankConfirmsTheCharge(ResponseDefinitionBuilder answer) {
+        wireMock.stubFor(WireMock.post("/mock-bank/pay").willReturn(answer));
+
+        Payment deposit = submitDeposit();
+
+        assertThat(deposit.getStatus()).isEqualTo(PaymentStatus.PENDING);
+        assertOutboxCount(0);
+
+        stubRisk("REJECTED"); // too late: the user may have been charged
+        makeStale(deposit.getId());
+        recoveryScheduler.recoverStuckPayment();
+
+        assertThat(reload(deposit.getId()).getStatus()).isEqualTo(PaymentStatus.AUTHORIZED);
+        assertOutboxPayloadStatusBySenderAndType(deposit.getUserId(), PaymentType.DEPOSIT, "POSTED", 1);
+        assertOutboxCount(1);
+        wireMock.verify(1, postRequestedFor(urlPathEqualTo("/mock-bank/pay")));
+    }
+
+    @Test
+    void depositTheBankNeverSaw_isChargedByRecovery() {
+        wireMock.stubFor(WireMock.post("/mock-bank/pay").willReturn(serverError()));
+        Payment deposit = submitDeposit();
+
+        wireMock.stubFor(get(urlPathMatching("/mock-bank/status/.*")).willReturn(okJson(
+                "{\"status\": \"NOT_FOUND\", \"reasonCode\": \"UNKNOWN\"}")));
+        wireMock.stubFor(WireMock.post("/mock-bank/pay").willReturn(bankApproved()));
+        makeStale(deposit.getId());
+        recoveryScheduler.recoverStuckPayment();
+
+        assertThat(reload(deposit.getId()).getStatus()).isEqualTo(PaymentStatus.AUTHORIZED);
+        // Both attempts name the same payment and the same card, so the bank can recognise the second one
+        wireMock.verify(2, postRequestedFor(urlPathEqualTo("/mock-bank/pay"))
+                .withRequestBody(containing(deposit.getId().toString()))
+                .withRequestBody(containing("src_card_" + deposit.getUserId())));
+    }
+
+    @Test
+    void declinedDeposit_failsWithTheBanksReason() {
+        wireMock.stubFor(WireMock.post("/mock-bank/pay").willReturn(okJson(
+                "{\"status\": \"DECLINED\", \"reasonCode\": \"CARD_EXPIRED\"}")));
+
+        Payment deposit = submitDeposit();
+
+        assertThat(deposit.getStatus()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(deposit.getErrorMessage()).contains("CARD_EXPIRED");
+        assertOutboxCount(0);
+    }
+
     @Test
     void resultThatKeepsFailing_isRetriedUntilItWorks() throws Exception {
         UUID paymentId = savePayment(PaymentType.TRANSFER, PaymentStatus.AUTHORIZED);
@@ -235,6 +300,13 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
         assertOutboxCount(1);
     }
 
+    private Payment submitDeposit() {
+        String key = "deposit-" + UUID.randomUUID();
+        paymentService.processPayment(UUID.randomUUID(),
+                new PaymentRequest(null, key, PaymentType.DEPOSIT, new BigDecimal("50.0000"), "USD"));
+        return paymentRepository.findByIdempotencyKey(key).orElseThrow();
+    }
+
     private UUID saveStuckPayment(PaymentStatus status) {
         UUID paymentId = savePayment(PaymentType.TRANSFER, status);
         makeStale(paymentId);
@@ -290,7 +362,7 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
                 "{\"status\": \"" + status + "\", \"reason\": \"test\"}")));
     }
 
-    private static com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder bankApproved() {
+    private static ResponseDefinitionBuilder bankApproved() {
         return okJson("""
                 {"transactionId": "3f8c2e4a-9b6d-4d91-8c7a-2f5b1e0d6a3f", "status": "APPROVED", "reasonCode": "SUCCESS"}
                 """);
