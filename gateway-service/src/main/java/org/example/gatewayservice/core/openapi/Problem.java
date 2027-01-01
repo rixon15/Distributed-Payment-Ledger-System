@@ -15,7 +15,8 @@ public record Problem(
         String detail,
         String instance,
         @Schema(description = "Only for errors a client is expected to handle in code",
-                allowableValues = {"idempotency_key_reused", "payment_limit_reached", "payment_outcome_unknown"})
+                allowableValues = {"approval_required", "idempotency_key_reused", "payment_limit_reached",
+                        "payment_outcome_unknown"})
         String code,
         @Schema(description = "Every wrong field of the body, only for a 400") List<Field> errors
 ) {

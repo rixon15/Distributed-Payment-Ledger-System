@@ -17,6 +17,7 @@ CREATE TABLE payments
     request_fingerprint     VARCHAR(64)                 NOT NULL,
     amount                  DECIMAL(19, 4)              NOT NULL,
     currency                VARCHAR(3)                  NOT NULL,
+    approved                BOOLEAN                     NOT NULL DEFAULT FALSE,
     status                  VARCHAR(255)                NOT NULL,
     bank_step_started       BOOLEAN                     NOT NULL DEFAULT FALSE,
     external_transaction_id VARCHAR(255),

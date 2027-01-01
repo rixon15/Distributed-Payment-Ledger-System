@@ -20,6 +20,10 @@ public class UserEntity {
     @Column(nullable = false, unique = true, length = 100)
     private String username;
 
+    /** Shown to anyone who is about to approve a transfer to this user. */
+    @Column(name = "display_name", nullable = false, length = 100)
+    private String displayName;
+
     @Column(name = "password_hash", nullable = false, length = 255)
     private String passwordHash;
 

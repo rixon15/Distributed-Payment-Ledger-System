@@ -3,6 +3,8 @@ package org.example.authorizationservice.service;
 import com.google.protobuf.Timestamp;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.example.authorizationservice.approval.PaymentApproval;
+import org.example.authorizationservice.approval.PaymentApprovalProperties;
 import org.example.authorizationservice.core.config.InternalTokenProperties;
 import org.example.authorizationservice.core.exception.UnknownResourceException;
 import org.example.authorizationservice.model.UserEntity;
@@ -19,6 +21,7 @@ import org.springframework.security.oauth2.jwt.JwtClaimsSet;
 import org.springframework.security.oauth2.jwt.JwtEncoder;
 import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationCode;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
@@ -30,6 +33,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -51,6 +55,7 @@ public class TokenExchangeService {
     private final JwtEncoder jwtEncoder;
     private final AuthorizationServerSettings authorizationServerSettings;
     private final InternalTokenProperties properties;
+    private final PaymentApprovalProperties approvalProperties;
 
     /**
      * @throws UnknownResourceException if the resource is not a configured internal audience
@@ -102,6 +107,11 @@ public class TokenExchangeService {
         Set<String> scopes = accessToken.getToken().getScopes();
         if (!scopes.isEmpty()) claims.claim("scope", String.join(" ", scopes));
 
+        if (resource.equals(approvalProperties.audience())) {
+            currentApproval(authorization, now).ifPresent(approval ->
+                    claims.claim(PaymentApproval.PARAMETER, List.of(approval.toDetail())));
+        }
+
         // Encoded directly, not through the token generator; its JWT customizer refuses access tokens by design
         JwsHeader header = JwsHeader.with(SignatureAlgorithm.PS256).type(TOKEN_TYPE).build();
         String jwt = jwtEncoder.encode(JwtEncoderParameters.from(header, claims.build())).getTokenValue();
@@ -112,6 +122,20 @@ public class TokenExchangeService {
                         .setCnfJkt(jkt)
                         .setExpiresAt(Timestamp.newBuilder().setSeconds(expiresAt.getEpochSecond())))
                 .build();
+    }
+
+    /**
+     * The payment the user approved, if they did so recently. Their approval is what created the authorization code, so
+     * its age is the approval's. A refreshed token keeps that code, and so can't make an approval last longer.
+     */
+    private Optional<PaymentApproval> currentApproval(OAuth2Authorization authorization, Instant now) {
+        OAuth2Authorization.Token<OAuth2AuthorizationCode> code = authorization.getToken(OAuth2AuthorizationCode.class);
+
+        if (code == null || code.getToken().getIssuedAt() == null
+                || !code.getToken().getIssuedAt().plus(approvalProperties.ttl()).isAfter(now)) {
+            return Optional.empty();
+        }
+        return PaymentApproval.of(authorization);
     }
 
     private static @Nullable String boundKeyThumbprint(OAuth2Authorization.Token<OAuth2AccessToken> accessToken) {

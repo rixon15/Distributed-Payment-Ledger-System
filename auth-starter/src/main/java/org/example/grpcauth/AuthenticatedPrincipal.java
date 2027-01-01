@@ -5,6 +5,8 @@ import org.example.grpcauth.exception.InsufficientScopeException;
 import org.jspecify.annotations.Nullable;
 
 import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -19,6 +21,8 @@ import java.util.Set;
  * @param expiresAt the {@code exp} claim
  * @param keyThumbprint the {@code cnf.jkt} claim: RFC 7638 thumbprint of the client's own key, {@code null} if the
  *                      token isn't bound to one. Not checked here, for services that verify signatures of the client.
+ * @param authorizationDetails the {@code authorization_details} claim (RFC 9396): what exactly the user agreed to, such
+ *                      as one payment. Empty if there is none. Its content is up to the service that understands it.
  */
 public record AuthenticatedPrincipal(
         String subject,
@@ -27,7 +31,8 @@ public record AuthenticatedPrincipal(
         String tokenId,
         Instant issuedAt,
         Instant expiresAt,
-        @Nullable String keyThumbprint
+        @Nullable String keyThumbprint,
+        List<Map<String, Object>> authorizationDetails
 ) {
 
     public AuthenticatedPrincipal {
@@ -37,8 +42,10 @@ public record AuthenticatedPrincipal(
         Objects.requireNonNull(tokenId, "tokenId");
         Objects.requireNonNull(issuedAt, "issuedAt");
         Objects.requireNonNull(expiresAt, "expiresAt");
+        Objects.requireNonNull(authorizationDetails, "authorizationDetails");
         audience = Set.copyOf(audience);
         scopes = Set.copyOf(scopes);
+        authorizationDetails = List.copyOf(authorizationDetails);
     }
 
     public boolean hasScope(String scope) {

@@ -41,6 +41,7 @@ The failure reason is logged at WARN on the server and never sent to the caller.
 | Required claims | `sub`, `exp`, `iat`, `jti` |
 | `exp` / `nbf` | with clock skew |
 | `iat` | not in the future, and not older than `max-token-age` (with clock skew), whatever `exp` says |
+| `authorization_details` | optional, must be an array of objects. Exposed as `principal.authorizationDetails()`; what they mean is up to the service |
 | `cnf.jkt` | optional, but a `cnf` without a `jkt` is refused. Exposed as `principal.keyThumbprint()`; the starter itself checks no client signature |
 | `scope` | parsed as a space-delimited string (RFC 9068) or a JSON array (Spring Authorization Server) |
 

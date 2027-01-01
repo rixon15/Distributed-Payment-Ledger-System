@@ -65,7 +65,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
         String key = "risk-reject-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any());
+        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any(), true);
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
@@ -81,7 +81,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
         String key = "risk-timeout-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any());
+        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any(), true);
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
@@ -97,7 +97,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
         String key = "risk-5xx-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any());
+        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any(), true);
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
@@ -114,7 +114,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
         String key = "risk-invalid-json-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any());
+        paymentService.processPayment(senderId, transferRequest(key), SignedRequests.any(), true);
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.TRANSFER, 0);
@@ -130,7 +130,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
         String key = "bank-5xx-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, depositRequest(key), SignedRequests.any());
+        paymentService.processPayment(senderId, depositRequest(key), SignedRequests.any(), true);
 
         awaitPaymentStatusByIdempotencyKey(key, "PENDING", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.DEPOSIT, 0);
@@ -146,7 +146,7 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
         String key = "bank-timeout-" + UUID.randomUUID();
         UUID senderId = UUID.randomUUID();
 
-        paymentService.processPayment(senderId, depositRequest(key), SignedRequests.any());
+        paymentService.processPayment(senderId, depositRequest(key), SignedRequests.any(), true);
 
         awaitPaymentStatusByIdempotencyKey(key, "PENDING", WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.DEPOSIT, 0);
@@ -163,13 +163,13 @@ class PaymentResilienceIntegrationTest extends AbstractIntegrationTest {
                         .withStatus(200)));
 
         PaymentRequest request = transferRequest(key);
-        paymentService.processPayment(senderID, request, SignedRequests.any());
+        paymentService.processPayment(senderID, request, SignedRequests.any(), true);
 
         awaitPaymentStatusByIdempotencyKey(key, "FAILED", WAIT_TIMEOUT);
 
         stubRiskApproved();
 
-        assertThat(paymentService.processPayment(senderID, request, SignedRequests.any()).getStatus()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(paymentService.processPayment(senderID, request, SignedRequests.any(), true).getStatus()).isEqualTo(PaymentStatus.FAILED);
 
         Integer count = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM payments WHERE idempotency_key = ?",

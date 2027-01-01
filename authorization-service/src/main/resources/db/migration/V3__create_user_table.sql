@@ -2,6 +2,7 @@ create table if not exists users
 (
     id                      uuid primary key,
     username                varchar(100)             not null unique,
+    display_name            varchar(100)             not null,
     password_hash           varchar(255)             not null,
     enabled                 boolean                  not null,
     account_non_locked      boolean                  not null,

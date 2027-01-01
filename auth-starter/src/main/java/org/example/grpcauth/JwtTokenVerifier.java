@@ -44,6 +44,7 @@ public class JwtTokenVerifier {
 
     private static final String SCOPE_CLAIM = "scope";
     private static final String CONFIRMATION_CLAIM = "cnf";
+    private static final String AUTHORIZATION_DETAILS_CLAIM = "authorization_details";
     private static final Set<String> REQUIRED_CLAIMS = Set.of(
             JWTClaimNames.SUBJECT, JWTClaimNames.EXPIRATION_TIME, JWTClaimNames.ISSUED_AT, JWTClaimNames.JWT_ID);
 
@@ -94,7 +95,8 @@ public class JwtTokenVerifier {
                 requireText(claims.getJWTID(), JWTClaimNames.JWT_ID),
                 claims.getIssueTime().toInstant(),
                 claims.getExpirationTime().toInstant(),
-                keyThumbprint(claims.getClaim(CONFIRMATION_CLAIM)));
+                keyThumbprint(claims.getClaim(CONFIRMATION_CLAIM)),
+                authorizationDetails(claims.getClaim(AUTHORIZATION_DETAILS_CLAIM)));
     }
 
     /**
@@ -108,6 +110,24 @@ public class JwtTokenVerifier {
             return thumbprint;
         }
         throw new InvalidTokenException("JWT cnf claim must contain a jkt thumbprint");
+    }
+
+    private static List<Map<String, Object>> authorizationDetails(@Nullable Object claim) throws InvalidTokenException {
+        if (claim == null) return List.of();
+        if (!(claim instanceof List<?> values)) {
+            throw new InvalidTokenException("JWT authorization_details claim must be an array");
+        }
+
+        List<Map<String, Object>> details = new ArrayList<>();
+        for (Object value : values) {
+            if (!(value instanceof Map<?, ?> detail)) {
+                throw new InvalidTokenException("JWT authorization_details claim must contain only objects");
+            }
+            Map<String, Object> copy = new HashMap<>();
+            detail.forEach((name, content) -> copy.put(String.valueOf(name), content));
+            details.add(Collections.unmodifiableMap(copy));
+        }
+        return details;
     }
 
     /**

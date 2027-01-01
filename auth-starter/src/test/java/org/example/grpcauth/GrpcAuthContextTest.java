@@ -6,6 +6,7 @@ import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -17,7 +18,7 @@ class GrpcAuthContextTest {
 
     private static final AuthenticatedPrincipal PRINCIPAL = new AuthenticatedPrincipal(
             TestTokens.SUBJECT, Set.of(TestTokens.AUDIENCE), Set.of("ledger:read"), "jti-1",
-            Instant.parse("2026-09-24T12:00:00Z"), Instant.parse("2026-09-24T12:01:00Z"), null);
+            Instant.parse("2026-09-24T12:00:00Z"), Instant.parse("2026-09-24T12:01:00Z"), null, List.of());
 
     @Test
     void isEmptyOutsideCall() {

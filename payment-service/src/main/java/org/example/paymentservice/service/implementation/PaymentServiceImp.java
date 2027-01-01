@@ -4,6 +4,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.example.paymentservice.core.exception.ApprovalRequiredException;
 import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
 import org.example.paymentservice.core.exception.InvalidPaymentException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
@@ -16,6 +17,7 @@ import org.example.paymentservice.signature.SignatureVerifier;
 import org.example.paymentservice.signature.SignedRequest;
 import org.example.paymentservice.service.PaymentService;
 import org.example.paymentservice.service.RequestFingerprint;
+import org.example.paymentservice.service.approval.ApprovalPolicy;
 import org.example.paymentservice.service.strategy.PaymentStrategy;
 import org.example.paymentservice.service.velocity.VelocityLimiter;
 import org.example.paymentservice.simulator.riskengine.dto.RiskRequest;
@@ -53,6 +55,7 @@ public class PaymentServiceImp implements PaymentService {
     private final RestClient restClient;
     private final TransactionTemplate tx;
     private final VelocityLimiter velocityLimiter;
+    private final ApprovalPolicy approvalPolicy;
     private final MeterRegistry meterRegistry;
 
     private final Map<PaymentType, PaymentStrategy> strategyMap = new EnumMap<>(PaymentType.class);
@@ -87,7 +90,8 @@ public class PaymentServiceImp implements PaymentService {
      * key on user and idempotency key is what makes sure only one of several identical requests gets that far.
      */
     @Override
-    public Payment processPayment(UUID senderId, PaymentRequest request, SignedRequest signedRequest) {
+    public Payment processPayment(UUID senderId, PaymentRequest request, SignedRequest signedRequest,
+                                  boolean approved) {
 
         PaymentStrategy strategy = strategyMap.get(request.type());
 
@@ -112,7 +116,7 @@ public class PaymentServiceImp implements PaymentService {
         Payment payment;
 
         try {
-            Creation creation = tx.execute(_ -> create(senderId, request, fingerprint, signedRequest));
+            Creation creation = tx.execute(_ -> create(senderId, request, fingerprint, signedRequest, approved));
 
             if (!creation.isNew()) {
                 return repeated(creation.payment(), fingerprint);
@@ -122,6 +126,10 @@ public class PaymentServiceImp implements PaymentService {
             log.warn("SECURITY: refused {} of {} {} by user {}, limit {} reached", request.type(), request.amount(),
                     request.currency(), senderId, e.getLimit());
             meterRegistry.counter("payments.velocity.refused", "limit", e.getLimit().name()).increment();
+            throw e;
+        } catch (ApprovalRequiredException e) {
+            log.info("{} of user {} needs an approval: {}", request.type(), senderId, e.getReason());
+            meterRegistry.counter("payments.approval.required", "reason", e.getReason().name()).increment();
             throw e;
         } catch (DataIntegrityViolationException e) {
             if (!isIdempotencyConstraintViolation(e)) {
@@ -166,7 +174,8 @@ public class PaymentServiceImp implements PaymentService {
     private record Creation(Payment payment, boolean isNew) {
     }
 
-    private Creation create(UUID senderId, PaymentRequest request, String fingerprint, SignedRequest signedRequest) {
+    private Creation create(UUID senderId, PaymentRequest request, String fingerprint, SignedRequest signedRequest,
+                            boolean approved) {
         if (velocityLimiter.appliesTo(request.type())) {
             velocityLimiter.lock(senderId);
 
@@ -178,10 +187,14 @@ public class PaymentServiceImp implements PaymentService {
                 return new Creation(existing.get(), false);
             }
 
+            // First, so that nobody is asked to approve a payment that would be refused anyway
             velocityLimiter.check(senderId, request);
+            if (!approved) {
+                approvalPolicy.check(senderId, request);
+            }
         }
 
-        Payment payment = paymentRepository.saveAndFlush(newPayment(senderId, request, fingerprint));
+        Payment payment = paymentRepository.saveAndFlush(newPayment(senderId, request, fingerprint, approved));
         signatureRepository.save(evidence(payment, signedRequest));
 
         return new Creation(payment, true);
@@ -199,7 +212,7 @@ public class PaymentServiceImp implements PaymentService {
                 .build();
     }
 
-    private static Payment newPayment(UUID senderId, PaymentRequest request, String fingerprint) {
+    private static Payment newPayment(UUID senderId, PaymentRequest request, String fingerprint, boolean approved) {
         boolean external = request.type() == PaymentType.DEPOSIT || request.type() == PaymentType.WITHDRAWAL;
 
         return Payment.builder()
@@ -210,6 +223,7 @@ public class PaymentServiceImp implements PaymentService {
                 .requestFingerprint(fingerprint)
                 .amount(request.amount())
                 .currency(CurrencyType.valueOf(request.currency()))
+                .approved(approved)
                 .status(PaymentStatus.PENDING)
                 .createdAt(LocalDateTime.now())
                 .build();

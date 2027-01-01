@@ -223,7 +223,7 @@ class VelocityLimitIntegrationTest extends AbstractIntegrationTest {
 
     private Payment pay(UUID userId, PaymentType type, UUID receiver, String key, String amount, String currency) {
         return paymentService.processPayment(userId,
-                new PaymentRequest(receiver, key, type, new BigDecimal(amount), currency), SignedRequests.any());
+                new PaymentRequest(receiver, key, type, new BigDecimal(amount), currency), SignedRequests.any(), true);
     }
 
     private static void stubRisk(String status) {

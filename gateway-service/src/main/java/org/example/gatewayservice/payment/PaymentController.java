@@ -132,8 +132,19 @@ public class PaymentController {
                     failureReason(response.getTerminal().getFailureReason())));
             case PENDING -> answer(HttpStatus.ACCEPTED, new SubmittedPaymentResponse(
                     response.getPending().getTransactionId(), PaymentStatus.PENDING, null));
+            case APPROVAL_REQUIRED -> throw problem(HttpStatus.FORBIDDEN, "approval_required",
+                    explain(response.getApprovalRequired().getReason()), null);
             case RESULT_NOT_SET -> throw new IllegalStateException("payment-service sent an empty result");
         };
+    }
+
+    private static String explain(ApprovalReason reason) {
+        String why = switch (reason) {
+            case NEW_RECEIVER -> "You haven't paid this receiver before, or only recently. ";
+            case LARGE_TOTAL -> "This is a large amount, alone or together with your other recent payments. ";
+            case APPROVAL_REASON_UNSPECIFIED, UNRECOGNIZED -> "";
+        };
+        return why + "Approve the payment, then send the same request again.";
     }
 
     private static ResponseEntity<SubmittedPaymentResponse> answer(HttpStatus status, SubmittedPaymentResponse body) {

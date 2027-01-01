@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Approve payment</title>
+    <style>
+        body { font-family: system-ui, sans-serif; background: #f4f5f7; color: #1c1e21; margin: 0; }
+        main { max-width: 24rem; margin: 10vh auto; padding: 2rem; background: #fff; border-radius: .75rem; }
+        h1 { font-size: 1rem; font-weight: 600; margin: 0 0 1rem; }
+        .amount { font-size: 2rem; font-weight: 700; margin: 0; }
+        .receiver { font-size: 1.25rem; margin: .25rem 0 1.5rem; overflow-wrap: anywhere; }
+        label, input, button { display: block; width: 100%; box-sizing: border-box; font: inherit; }
+        input { padding: .6rem; margin: .25rem 0 1rem; border: 1px solid #8a8f98; border-radius: .4rem; }
+        button { padding: .7rem; margin-top: .5rem; border: 1px solid #1f5fbf; border-radius: .4rem; cursor: pointer; }
+        .approve { background: #1f5fbf; color: #fff; }
+        .cancel { background: #fff; color: #1f5fbf; }
+        .error { color: #b3261e; }
+        .note { font-size: .875rem; color: #555b64; }
+    </style>
+</head>
+<body>
+<main>
+    <h1 th:text="${transfer} ? 'Approve this transfer' : 'Approve this withdrawal'">Approve this transfer</h1>
+    <p class="amount" th:text="${amount}">500.00 EUR</p>
+    <p class="receiver" th:if="${transfer}">to <strong th:text="${receiver}">Anna Example</strong></p>
+    <p class="receiver" th:unless="${transfer}">to your own bank account</p>
+    <p class="note">Requested by <span th:text="${clientName}">the app</span> for
+        <span th:text="${username}">you</span>. Approve only if you started this payment yourself. Nobody who works for
+        us will ever ask you to.</p>
+
+    <form method="post" action="/oauth2/authorize">
+        <input type="hidden" name="client_id" th:value="${clientId}">
+        <input type="hidden" name="state" th:value="${state}">
+        <p class="error" role="alert" th:if="${wrongPassword}">That password is not correct.</p>
+        <label for="password">Your password</label>
+        <input id="password" type="password" name="password" autocomplete="current-password" required autofocus>
+        <button class="approve" type="submit" name="decision" value="approve">Approve</button>
+        <button class="cancel" type="submit" name="decision" value="cancel" formnovalidate>Cancel</button>
+    </form>
+</main>
+</body>
+</html>

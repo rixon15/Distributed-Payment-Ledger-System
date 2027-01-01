@@ -53,6 +53,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -103,6 +104,13 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
     @BeforeEach
     void setUp() {
         jdbcTemplate.execute("TRUNCATE TABLE outbox_events, payments CASCADE");
+        // So that the receiver is known, and payments need no approval unless a test is about that
+        jdbcTemplate.update("""
+                INSERT INTO payments (id, user_id, receiver_id, type, idempotency_key, request_fingerprint, amount,
+                                      currency, status, created_at, version)
+                VALUES (gen_random_uuid(), ?, ?::uuid, 'TRANSFER', 'earlier', 'none', 1, 'USD', 'COMPLETED',
+                        now() - interval '2 days', 0)
+                """, caller, RECEIVER);
         channel = ManagedChannelBuilder.forAddress("localhost", grpcServer.getPort()).usePlaintext().build();
         Awaitility.await().until(subscription::isListening);
         stubRisk("APPROVED");
@@ -289,6 +297,30 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
+    void paymentToANewReceiver_goesThroughOnlyWithAnApprovalOfExactlyThatPayment() throws Exception {
+        String stranger = UUID.randomUUID().toString();
+        SubmitPaymentRequest request = transfer("key-1", "10", stranger);
+
+        assertThat(stub(caller).submitPayment(request).getApprovalRequired().getReason())
+                .isEqualTo(ApprovalReason.NEW_RECEIVER);
+        assertPaymentCount(0);
+
+        String token = token(caller, "payment-service", List.of(Map.of("type", "transfer", "idempotencyKey", "key-1",
+                "receiverId", stranger, "amount", "10.00", "currency", "USD")));
+        for (SubmitPaymentRequest other : List.of(transfer("key-1", "11", stranger), transfer("key-2", "10", stranger),
+                transfer("key-1", "10", UUID.randomUUID().toString()))) {
+            assertThat(stub(token).submitPayment(other).hasApprovalRequired()).isTrue();
+        }
+        assertPaymentCount(0);
+
+        String id = stub(token).submitPayment(request).getPending().getTransactionId();
+        assertThat(stub(token).submitPayment(request).getPending().getTransactionId()).isEqualTo(id);
+        assertPaymentCount(1);
+        assertThat(jdbcTemplate.queryForObject("SELECT approved FROM payments WHERE id = ?::uuid", Boolean.class, id))
+                .isTrue();
+    }
+
+    @Test
     void callsWithoutATokenForThisServiceAreRefused() throws Exception {
         SubmitPaymentRequest request = transfer("key-1", "10", RECEIVER);
 
@@ -317,7 +349,7 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
     }
 
     private void assertPaymentCount(int expected) {
-        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payments", Integer.class)).isEqualTo(expected);
+        assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM payments WHERE idempotency_key <> 'earlier'", Integer.class)).isEqualTo(expected);
     }
 
     private static Status.Code failureOf(ThrowingCallable call) {
@@ -374,6 +406,10 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
     }
 
     private static String token(UUID userId, String audience) throws Exception {
+        return token(userId, audience, null);
+    }
+
+    private static String token(UUID userId, String audience, List<Map<String, Object>> approved) throws Exception {
         Instant now = Instant.now();
         SignedJWT jwt = new SignedJWT(
                 new JWSHeader.Builder(JWSAlgorithm.PS256).type(new JOSEObjectType("at+jwt"))
@@ -381,6 +417,7 @@ class PaymentGrpcIntegrationTest extends AbstractIntegrationTest {
                 new JWTClaimsSet.Builder().issuer(ISSUER).audience(audience).subject(userId.toString())
                         .jwtID(UUID.randomUUID().toString()).issueTime(Date.from(now))
                         .claim("cnf", Map.of("jkt", SignedRequests.thumbprint(SignedRequests.KEY)))
+                        .claim("authorization_details", approved)
                         .expirationTime(Date.from(now.plusSeconds(60))).build());
         jwt.sign(new RSASSASigner(SIGNING_KEY));
         return jwt.serialize();

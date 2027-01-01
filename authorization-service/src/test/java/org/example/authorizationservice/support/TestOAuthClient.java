@@ -21,6 +21,7 @@ import org.springframework.security.oauth2.server.authorization.settings.ClientS
 import org.springframework.security.oauth2.server.authorization.settings.OAuth2TokenFormat;
 import org.springframework.security.oauth2.server.authorization.settings.TokenSettings;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.util.UriComponentsBuilder;
@@ -48,6 +49,8 @@ public final class TestOAuthClient implements AutoCloseable {
     private static final String REDIRECT_URI = "https://client.example.com/callback";
     private static final String CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
+    private static final String CODE_VERIFIER = UUID.randomUUID() + "-" + UUID.randomUUID();
+
     private final MockMvc mockMvc;
     private final String clientId;
     private final RSAKey clientAssertionKey;
@@ -67,6 +70,7 @@ public final class TestOAuthClient implements AutoCloseable {
         registeredClientRepository.save(RegisteredClient
                 .withId(existing != null ? existing.getId() : UUID.randomUUID().toString())
                 .clientId(clientId)
+                .clientName("Name of " + clientId)
                 .clientAuthenticationMethod(ClientAuthenticationMethod.PRIVATE_KEY_JWT)
                 .authorizationGrantType(AuthorizationGrantType.AUTHORIZATION_CODE)
                 .redirectUri(REDIRECT_URI)
@@ -95,52 +99,63 @@ public final class TestOAuthClient implements AutoCloseable {
     }
 
     public String obtainAccessToken(String username, JWK dpopKey) throws Exception {
-        String codeVerifier = UUID.randomUUID() + "-" + UUID.randomUUID();
-        String tokenEndpoint = issuer + "/oauth2/token";
+        String requestUri = requestUri(push(null));
 
-        MultiValueMap<String, String> parBody = new LinkedMultiValueMap<>();
-        parBody.add("response_type", "code");
-        parBody.add("client_id", clientId);
-        parBody.add("redirect_uri", REDIRECT_URI);
-        parBody.add("scope", "profile");
-        parBody.add("code_challenge", codeChallenge(codeVerifier));
-        parBody.add("code_challenge_method", "S256");
-        parBody.add("client_assertion_type", CLIENT_ASSERTION_TYPE);
-        parBody.add("client_assertion", clientAssertion(issuer + "/oauth2/par"));
+        return JsonPath.read(redeem(authorize(requestUri, username), dpopKey), "$.access_token");
+    }
 
-        String parResponse = mockMvc.perform(post("/oauth2/par")
-                        .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                        .params(parBody))
-                .andExpect(status().isCreated())
-                .andReturn().getResponse().getContentAsString();
+    /** @param authorizationDetails a payment to approve, or null for an ordinary login */
+    public ResultActions push(String authorizationDetails) throws Exception {
+        MultiValueMap<String, String> body = new LinkedMultiValueMap<>();
+        body.add("response_type", "code");
+        body.add("client_id", clientId);
+        body.add("redirect_uri", REDIRECT_URI);
+        body.add("scope", "profile");
+        body.add("code_challenge", codeChallenge(CODE_VERIFIER));
+        body.add("code_challenge_method", "S256");
+        body.add("client_assertion_type", CLIENT_ASSERTION_TYPE);
+        body.add("client_assertion", clientAssertion(issuer + "/oauth2/par"));
+        if (authorizationDetails != null) body.add("authorization_details", authorizationDetails);
 
-        String redirectedUrl = mockMvc.perform(get(UriComponentsBuilder.fromPath("/oauth2/authorize")
+        return mockMvc.perform(post("/oauth2/par").contentType(MediaType.APPLICATION_FORM_URLENCODED).params(body));
+    }
+
+    public String requestUri(ResultActions response) throws Exception {
+        String json = response.andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+
+        return JsonPath.read(json, "$.request_uri");
+    }
+
+    /** @return where the browser is sent: back to the client, or to the approval page */
+    public String authorize(String requestUri, String username) throws Exception {
+        return mockMvc.perform(get(UriComponentsBuilder.fromPath("/oauth2/authorize")
                         .queryParam("client_id", clientId)
-                        .queryParam("request_uri", JsonPath.<String>read(parResponse, "$.request_uri"))
+                        .queryParam("request_uri", requestUri)
                         .build().encode().toUri())
                         .with(user(username)))
                 .andReturn().getResponse().getRedirectedUrl();
+    }
 
-        assert redirectedUrl != null;
+    /** @return the token response */
+    public String redeem(String redirectedUrl, JWK dpopKey) throws Exception {
+        String tokenEndpoint = issuer + "/oauth2/token";
         String code = UriComponentsBuilder.fromUriString(redirectedUrl).build().getQueryParams().getFirst("code");
 
-        MultiValueMap<String, String> tokenBody = new LinkedMultiValueMap<>();
-        tokenBody.add("grant_type", "authorization_code");
-        tokenBody.add("code", code);
-        tokenBody.add("redirect_uri", REDIRECT_URI);
-        tokenBody.add("code_verifier", codeVerifier);
-        tokenBody.add("client_id", clientId);
-        tokenBody.add("client_assertion_type", CLIENT_ASSERTION_TYPE);
-        tokenBody.add("client_assertion", clientAssertion(tokenEndpoint));
+        MultiValueMap<String, String> body = new LinkedMultiValueMap<>();
+        body.add("grant_type", "authorization_code");
+        body.add("code", code);
+        body.add("redirect_uri", REDIRECT_URI);
+        body.add("code_verifier", CODE_VERIFIER);
+        body.add("client_id", clientId);
+        body.add("client_assertion_type", CLIENT_ASSERTION_TYPE);
+        body.add("client_assertion", clientAssertion(tokenEndpoint));
 
-        String tokenResponse = mockMvc.perform(post("/oauth2/token")
+        return mockMvc.perform(post("/oauth2/token")
                         .contentType(MediaType.APPLICATION_FORM_URLENCODED)
                         .header("DPoP", DpopProofs.signedBy(dpopKey).forRequest("POST", tokenEndpoint).build())
-                        .params(tokenBody))
+                        .params(body))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
-
-        return JsonPath.read(tokenResponse, "$.access_token");
     }
 
     public void revoke(String accessToken) throws Exception {

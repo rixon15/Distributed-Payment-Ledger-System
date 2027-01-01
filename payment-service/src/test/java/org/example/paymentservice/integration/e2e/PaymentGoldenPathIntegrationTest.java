@@ -79,7 +79,7 @@ class PaymentGoldenPathIntegrationTest extends AbstractIntegrationTest {
                 "USD"
         );
 
-        paymentService.processPayment(senderId, request, SignedRequests.any());
+        paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
         assertPaymentRow(senderId, receiverId, PaymentType.TRANSFER, idempotencyKey, "100.0000", "USD");
@@ -99,7 +99,7 @@ class PaymentGoldenPathIntegrationTest extends AbstractIntegrationTest {
                 "USD"
         );
 
-        paymentService.processPayment(senderId, request, SignedRequests.any());
+        paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
         assertPaymentRow(senderId, senderId, PaymentType.DEPOSIT, idempotencyKey, "50.0000", "USD");
@@ -119,7 +119,7 @@ class PaymentGoldenPathIntegrationTest extends AbstractIntegrationTest {
                 "USD"
         );
 
-        paymentService.processPayment(senderId, request, SignedRequests.any());
+        paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         awaitPaymentCountByIdempotencyKey(idempotencyKey, 1, WAIT_TIMEOUT);
         assertPaymentRow(senderId, senderId, PaymentType.WITHDRAWAL, idempotencyKey, "10.0000", "USD");

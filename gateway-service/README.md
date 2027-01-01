@@ -62,6 +62,7 @@ same one whenever that request is repeated.
 |---|---|
 | 201 | the payment has ended. `status` says how: `COMPLETED`, or `FAILED` with a `failureReason` |
 | 202 | still `PENDING` after 2 seconds; poll the `Location` header |
+| 403 `approval_required` | the user must [approve this payment](#approved-payments) first. Nothing was saved |
 | 422 `idempotency_key_reused` | the key belongs to a different request |
 | 429 `payment_limit_reached` | too many payments, or too much money, in a short time. Nothing was saved, so the same key may be used again later |
 | 503, 504 or 500 with `payment_outcome_unknown` | **the payment may exist.** Repeat the request with the same key: it returns the payment or creates it. A new key could pay twice |
@@ -99,6 +100,59 @@ The draft FAPI 2.0 profile for HTTP signatures also wants `Authorization` and `D
 payment-service would need the client's access token to check them. The signature is tied to the token another way:
 payment-service only accepts the key that authorization-service named in the internal token (`cnf.jkt`).
 
+### Approved payments
+
+A signature proves that the client's key asked for a payment, not that the user wanted it. So the user must approve
+some payments with their password, on a page of authorization-service that shows the exact amount and receiver:
+
+- every transfer to a new receiver, which is anyone without a completed transfer from this user at least 24 hours ago;
+- every transfer or withdrawal that takes the unapproved total of the last 24 hours above 2,000 per currency. The
+  total and not the single amount, or a large payment could be split into small ones.
+
+payment-service decides this (`ApprovalPolicy`, `app.approval.*`), so a compromised gateway can't skip it. An approval
+doesn't lift the [velocity limits](../README.md#velocity-limits): someone who is being deceived approves too.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant C as Client
+    participant G as gateway-service
+    participant A as authorization-service
+    participant P as payment-service
+    C->>G: POST /v1/transfers, signed, key K
+    G->>P: SubmitPayment
+    P-->>C: 403 approval_required, nothing saved
+    C->>A: PAR with authorization_details: this payment, key K
+    C->>U: open the authorization page
+    A->>U: "500.00 EUR to Anna Example", asks for the password
+    U->>A: Approve
+    A-->>C: new access token that carries the approval
+    C->>G: the same request, key K, with the new token and signed by its key
+    G->>A: ExchangeToken
+    A-->>G: internal JWT with authorization_details
+    G->>P: SubmitPayment
+    P->>P: approval equals the signed payment?
+    P-->>C: 201 or 202
+```
+
+The client sends the approval request (RFC 9396) with its pushed authorization request:
+
+```json
+[{"type": "transfer", "idempotencyKey": "5f0c...", "receiverId": "<uuid>", "amount": "500.00", "currency": "EUR"}]
+```
+
+`type` is `transfer` or `withdrawal`, which has no `receiverId`. Exactly one payment can be asked for at a time.
+
+- **It works once.** The approval names the payment's idempotency key, and payment-service saves only one payment per
+  user and key. Sending it again returns the same payment.
+- **It can be used for 5 minutes** after the user's decision (`payment-approval.ttl`). Refreshing the token doesn't
+  extend that.
+- **The password is asked for every time**, even though the user is logged in. Otherwise whoever has the browser
+  session could approve with one click. A second factor is planned.
+- **The page belongs to authorization-service**, so a compromised client can't show one payment and request another.
+- The page shows the receiver's name to whoever is about to pay them. That lets someone who knows a user's id look up
+  their name, which is accepted: checking the name is what protects against paying the wrong person.
+
 ### Size limits
 
 | Part | Limit | Above it |
@@ -114,6 +168,7 @@ Errors are RFC 9457 problem details:
 |---|---|
 | 400 | invalid request; `errors` lists every wrong field. Also a missing or refused signature |
 | 401 | the token or proof was refused; `WWW-Authenticate: DPoP` names which |
+| 403 | the user must approve the payment first |
 | 404 | unknown path, or nothing found |
 | 413 | the request body is too large |
 | 502 | an internal service gave an unexpected answer, including a refused internal token (not the client's fault, so never 401) |
@@ -155,7 +210,11 @@ What the called service checks is in the [auth-starter's threat model](../auth-s
 | Uses a captured proof for another request | `htm`, `htu` and `ath` checks | the query string isn't signed (RFC 9449 excludes it from `htu`), so the replay check is what protects it |
 | Spoofs the `Host` header to make a proof match | `htu` is compared with the configured `gateway.public-base-url` | |
 | Picks a weak signature algorithm | allowlist: PS256 and ES256 | as FAPI 2.0 requires |
-| Uses a stolen session to drain an account | [velocity limits](../README.md#velocity-limits) in payment-service | limits the damage, doesn't prevent it |
+| Uses a stolen session to drain an account | [approvals](#approved-payments) with the user's password, and [velocity limits](../README.md#velocity-limits) | small payments to known receivers still go through |
+| Uses an approval for another payment, or twice | it names the receiver, amount and idempotency key | |
+| Invents an approval inside a compromised gateway | it is part of the internal token, which only authorization-service can sign | |
+| Knows the user's password, or talks them into approving | velocity limits | **partly**: a second factor is planned, and nothing technical stops a deceived user |
+| Guesses the password on the approval page | **not yet stopped**, login limits are planned | every wrong one is logged with `SECURITY:` |
 | Uses a revoked token | a new exchange for every payment, internal token lifetime for reads | reads **up to 60s late**, see [Revocation](#revocation) |
 | Asks for another user's balance, or pays with their money | no request field names the caller | |
 | Probes for other users' payments | same 404 as for a missing one | payment-service logs the attempt |
@@ -202,6 +261,7 @@ Every request needs a login and a signed proof, which `tools/devclient.py` takes
 ```bash
 tools/devclient.py seed
 tools/devclient.py request GET '/v1/balance?currency=USD'
+tools/devclient.py request POST /v1/withdrawals --body '{"amount": "10", "currency": "USD"}' --approve
 ```
 
 Tests need Docker: `./mvnw -pl gateway-service -am verify`. Checks against the real services are listed in

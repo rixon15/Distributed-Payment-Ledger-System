@@ -84,8 +84,8 @@ class PaymentIdempotencyIntegrationTest extends AbstractIntegrationTest {
         UUID senderId = UUID.randomUUID();
         PaymentRequest request = transfer("key-1", "10.0000");
 
-        Payment first = paymentService.processPayment(senderId, request, SignedRequests.any());
-        Payment second = paymentService.processPayment(senderId, request, SignedRequests.any());
+        Payment first = paymentService.processPayment(senderId, request, SignedRequests.any(), true);
+        Payment second = paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         assertThat(second.getId()).isEqualTo(first.getId());
         assertOutboxCount(1);
@@ -95,8 +95,8 @@ class PaymentIdempotencyIntegrationTest extends AbstractIntegrationTest {
     void sameAmountWrittenDifferently_isTheSameRequest() {
         UUID senderId = UUID.randomUUID();
 
-        Payment first = paymentService.processPayment(senderId, transfer("key-1", "10.0"), SignedRequests.any());
-        Payment second = paymentService.processPayment(senderId, transfer("key-1", "10.00"), SignedRequests.any());
+        Payment first = paymentService.processPayment(senderId, transfer("key-1", "10.0"), SignedRequests.any(), true);
+        Payment second = paymentService.processPayment(senderId, transfer("key-1", "10.00"), SignedRequests.any(), true);
 
         assertThat(second.getId()).isEqualTo(first.getId());
         assertOutboxCount(1);
@@ -115,9 +115,9 @@ class PaymentIdempotencyIntegrationTest extends AbstractIntegrationTest {
     @MethodSource("requestsThatDifferInOneField")
     void keyReusedForADifferentRequest_isRefused(PaymentRequest different) {
         UUID senderId = UUID.randomUUID();
-        paymentService.processPayment(senderId, transfer("key-1", "10.0000"), SignedRequests.any());
+        paymentService.processPayment(senderId, transfer("key-1", "10.0000"), SignedRequests.any(), true);
 
-        assertThatThrownBy(() -> paymentService.processPayment(senderId, different, SignedRequests.any()))
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, different, SignedRequests.any(), true))
                 .isInstanceOf(IdempotencyKeyReusedException.class);
 
         assertPaymentCount(1);
@@ -128,8 +128,8 @@ class PaymentIdempotencyIntegrationTest extends AbstractIntegrationTest {
     void anotherUsersKey_isNoObstacle() {
         PaymentRequest request = transfer("key-1", "10.0000");
 
-        Payment first = paymentService.processPayment(UUID.randomUUID(), request, SignedRequests.any());
-        Payment second = paymentService.processPayment(UUID.randomUUID(), request, SignedRequests.any());
+        Payment first = paymentService.processPayment(UUID.randomUUID(), request, SignedRequests.any(), true);
+        Payment second = paymentService.processPayment(UUID.randomUUID(), request, SignedRequests.any(), true);
 
         assertThat(second.getId()).isNotEqualTo(first.getId());
         assertOutboxCount(2);
@@ -146,7 +146,7 @@ class PaymentIdempotencyIntegrationTest extends AbstractIntegrationTest {
             for (int i = 0; i < 50; i++) {
                 answers.add(pool.submit(() -> {
                     start.await();
-                    return paymentService.processPayment(senderId, request, SignedRequests.any());
+                    return paymentService.processPayment(senderId, request, SignedRequests.any(), true);
                 }));
             }
             start.countDown();

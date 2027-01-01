@@ -20,6 +20,10 @@ import java.lang.annotation.Target;
         headers = @Header(name = "Location", description = "The payment", schema = @Schema(type = "string")))
 @ApiResponse(responseCode = "202", description = "Still `PENDING`; poll the `Location`",
         headers = @Header(name = "Location", description = "The payment", schema = @Schema(type = "string")))
+@ApiResponse(responseCode = "403", description = "`approval_required`: nothing was saved. Let the user approve the "
+        + "payment at authorization-service (`authorization_details`), then repeat the request with the same "
+        + "`Idempotency-Key` and the new access token", content = @Content(
+        mediaType = "application/problem+json", schema = @Schema(implementation = Problem.class)))
 @ApiResponse(responseCode = "413", description = "The body is larger than any valid payment", content = @Content(
         mediaType = "application/problem+json", schema = @Schema(implementation = Problem.class)))
 @ApiResponse(responseCode = "415", description = "The body is not `application/json`", content = @Content(

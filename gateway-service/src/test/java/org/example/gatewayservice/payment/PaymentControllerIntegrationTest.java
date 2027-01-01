@@ -217,6 +217,19 @@ class PaymentControllerIntegrationTest {
     }
 
     @Test
+    void paymentThatNeedsAnApproval_is403_andSaysWhatToDo() throws Exception {
+        PAYMENTS.answer = observer -> complete(observer, SubmitPaymentResponse.newBuilder().setApprovalRequired(
+                ApprovalRequired.newBuilder().setReason(ApprovalReason.NEW_RECEIVER)).build());
+
+        submit("/v1/transfers", TRANSFER)
+                .andExpect(status().isForbidden())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.code").value("approval_required"))
+                .andExpect(jsonPath("$.detail").value(containsString("haven't paid this receiver before")))
+                .andExpect(jsonPath("$.detail").value(containsString("send the same request again")));
+    }
+
+    @Test
     void reachedLimit_is429_withTheReason() throws Exception {
         PAYMENTS.answer = observer -> observer.onError(Status.RESOURCE_EXHAUSTED
                 .withDescription("Too many payments in a short time. Try again later.").asRuntimeException());

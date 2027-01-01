@@ -13,9 +13,12 @@ import org.example.grpc.common.CurrencyType;
 import org.example.grpc.common.Money;
 import org.example.grpc.payment.*;
 import org.example.grpcauth.GrpcAuthContext;
+import org.example.paymentservice.core.exception.ApprovalRequiredException;
+import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.Payment;
 import org.example.paymentservice.service.PaymentResultWaiter;
 import org.example.paymentservice.service.PaymentService;
+import org.example.paymentservice.service.approval.PaymentApproval;
 import org.example.paymentservice.signature.InvalidSignatureException;
 import org.example.paymentservice.signature.SignatureVerifier;
 import org.example.paymentservice.signature.SignedPaymentReader;
@@ -77,7 +80,19 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
         verifySignature(signedRequest);
 
         // From here on, everything about the payment comes from what the user signed
-        Payment payment = paymentService.processPayment(callerId(), paymentReader.read(signedRequest), signedRequest);
+        PaymentRequest paymentRequest = paymentReader.read(signedRequest);
+        boolean approved = PaymentApproval.covers(
+                GrpcAuthContext.requirePrincipal().authorizationDetails(), paymentRequest);
+        Payment payment;
+
+        try {
+            payment = paymentService.processPayment(callerId(), paymentRequest, signedRequest, approved);
+        } catch (ApprovalRequiredException e) {
+            responseObserver.onNext(SubmitPaymentResponse.newBuilder().setApprovalRequired(ApprovalRequired.newBuilder()
+                    .setReason(ApprovalReason.valueOf(e.getReason().name()))).build());
+            responseObserver.onCompleted();
+            return;
+        }
 
         Duration wait = Duration.ofMillis(request.getMaxWaitMs()).minusNanos(System.nanoTime() - start);
         payment = resultWaiter.await(payment, shortest(wait, longestWait, timeUntilDeadline()));

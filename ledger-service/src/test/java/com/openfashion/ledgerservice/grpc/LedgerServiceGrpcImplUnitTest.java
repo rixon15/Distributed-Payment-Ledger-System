@@ -35,6 +35,7 @@ import org.springframework.orm.jpa.JpaSystemException;
 import java.math.BigDecimal;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -59,7 +60,7 @@ class LedgerServiceGrpcImplUnitTest {
     void setUp() throws Exception {
         JwtTokenVerifier verifier = mock(JwtTokenVerifier.class);
         when(verifier.verify("user-token")).thenReturn(new AuthenticatedPrincipal(USER_ID.toString(),
-                Set.of("ledger-service"), Set.of(), "jti", Instant.now(), Instant.now().plusSeconds(60), null));
+                Set.of("ledger-service"), Set.of(), "jti", Instant.now(), Instant.now().plusSeconds(60), null, List.of()));
 
         String serverName = InProcessServerBuilder.generateName();
         server = InProcessServerBuilder.forName(serverName)

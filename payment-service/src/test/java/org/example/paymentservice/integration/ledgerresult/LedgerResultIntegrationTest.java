@@ -309,7 +309,7 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
     private Payment submitDeposit() {
         String key = "deposit-" + UUID.randomUUID();
         return paymentService.processPayment(UUID.randomUUID(),
-                new PaymentRequest(null, key, PaymentType.DEPOSIT, new BigDecimal("50.0000"), "USD"), SignedRequests.any());
+                new PaymentRequest(null, key, PaymentType.DEPOSIT, new BigDecimal("50.0000"), "USD"), SignedRequests.any(), true);
     }
 
     private UUID saveStuckPayment(PaymentStatus status) {

@@ -14,6 +14,7 @@ service PaymentService {
   // INVALID_ARGUMENT     wrong signature or wrong content. Nothing was saved, and the description may be shown.
   // FAILED_PRECONDITION  the idempotency key belongs to a different request.
   // RESOURCE_EXHAUSTED   the user has reached a limit. Nothing was saved, and the description may be shown.
+  // A payment that needs the user's approval is not an error but the result "approval_required".
   rpc SubmitPayment(SubmitPaymentRequest) returns (SubmitPaymentResponse);
   // NOT_FOUND for a payment of another user too, so that a caller can't find out which ids exist.
   rpc GetPaymentStatus(GetPaymentStatusRequest) returns (GetPaymentStatusResponse);
@@ -65,6 +66,8 @@ message SubmitPaymentResponse {
   oneof result {
     TerminalResult terminal = 1;
     PendingResult pending = 2;
+    // Nothing was saved. The same request, with the same key, succeeds with a token that carries the approval.
+    ApprovalRequired approval_required = 3;
   }
 }
 
@@ -76,6 +79,18 @@ message TerminalResult {
 
 message PendingResult {
   string transaction_id = 1;
+}
+
+message ApprovalRequired {
+  ApprovalReason reason = 1;
+}
+
+enum ApprovalReason {
+  APPROVAL_REASON_UNSPECIFIED = 0;
+  // The user has only recently started paying this receiver, or never has.
+  NEW_RECEIVER = 1;
+  // Too much money in a short time without an approval.
+  LARGE_TOTAL = 2;
 }
 
 message GetPaymentStatusRequest {
