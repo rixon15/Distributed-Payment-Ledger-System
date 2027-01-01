@@ -1,9 +1,10 @@
 package org.example.paymentservice.unit.services;
 
+import org.example.paymentservice.support.SignedRequests;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.example.paymentservice.core.exception.IdempotencyKeyReusedException;
-import org.example.paymentservice.core.exception.InvalidTransferException;
+import org.example.paymentservice.core.exception.InvalidPaymentException;
 import org.example.paymentservice.core.exception.PaymentNotFoundException;
 import org.example.paymentservice.core.exception.VelocityLimitExceededException;
 import org.example.paymentservice.dto.PaymentRequest;
@@ -13,10 +14,12 @@ import org.example.paymentservice.model.PaymentStatus;
 import org.example.paymentservice.model.PaymentType;
 import org.example.paymentservice.model.ReviewReason;
 import org.example.paymentservice.repository.PaymentRepository;
+import org.example.paymentservice.repository.PaymentSignatureRepository;
 import org.example.paymentservice.service.RequestFingerprint;
 import org.example.paymentservice.service.implementation.PaymentServiceImp;
 import org.example.paymentservice.service.strategy.PaymentStrategy;
 import org.example.paymentservice.service.velocity.VelocityLimit;
+import org.example.paymentservice.service.approval.ApprovalPolicy;
 import org.example.paymentservice.service.velocity.VelocityLimiter;
 import org.example.paymentservice.simulator.riskengine.dto.RiskRequest;
 import org.example.paymentservice.simulator.riskengine.dto.RiskResponse;
@@ -54,6 +57,9 @@ class PaymentServiceUnitTest {
     private PaymentRepository paymentRepository;
 
     @Mock
+    private PaymentSignatureRepository signatureRepository;
+
+    @Mock
     private PaymentStrategy transferStrategy;
 
     @Mock
@@ -80,6 +86,9 @@ class PaymentServiceUnitTest {
     @Mock
     private VelocityLimiter velocityLimiter;
 
+    @Mock
+    private ApprovalPolicy approvalPolicy;
+
     private final MeterRegistry meterRegistry = new SimpleMeterRegistry();
 
     private PaymentServiceImp paymentService;
@@ -88,10 +97,12 @@ class PaymentServiceUnitTest {
     void setUp() {
         paymentService = new PaymentServiceImp(
                 paymentRepository,
+                signatureRepository,
                 List.of(transferStrategy, depositStrategy, withdrawalStrategy),
                 restClient,
                 tx,
                 velocityLimiter,
+                approvalPolicy,
                 meterRegistry
         );
 
@@ -102,10 +113,12 @@ class PaymentServiceUnitTest {
     void initStrategies_shouldMapSupportedStrategies() {
         PaymentServiceImp service = new PaymentServiceImp(
                 paymentRepository,
+                signatureRepository,
                 List.of(transferStrategy, depositStrategy, withdrawalStrategy),
                 restClient,
                 tx,
                 velocityLimiter,
+                approvalPolicy,
                 meterRegistry
         );
 
@@ -144,7 +157,7 @@ class PaymentServiceUnitTest {
                 "USD"
         );
 
-        assertThatThrownBy(() -> paymentService.processPayment(senderId, request))
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, request, SignedRequests.any(), true))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining("No strategy found for type");
     }
@@ -157,8 +170,8 @@ class PaymentServiceUnitTest {
         UUID senderId = UUID.randomUUID();
         PaymentRequest request = transferRequest("self-transfer-key", senderId);
 
-        assertThatThrownBy(() -> paymentService.processPayment(senderId, request))
-                .isInstanceOf(InvalidTransferException.class)
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, request, SignedRequests.any(), true))
+                .isInstanceOf(InvalidPaymentException.class)
                 .hasMessageContaining("cannot transfer money to your own account");
 
         verifyNoInteractions(paymentRepository);
@@ -175,7 +188,7 @@ class PaymentServiceUnitTest {
         Payment existing = existingPayment(senderId, request);
         when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "dup-key")).thenReturn(Optional.of(existing));
 
-        assertThat(paymentService.processPayment(senderId, request)).isSameAs(existing);
+        assertThat(paymentService.processPayment(senderId, request, SignedRequests.any(), true)).isSameAs(existing);
 
         verify(paymentRepository, never()).saveAndFlush(any());
         verifyNoInteractions(restClient);
@@ -191,7 +204,7 @@ class PaymentServiceUnitTest {
         when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "dup-key")).thenReturn(Optional.of(existing));
 
         PaymentRequest different = transferRequest("dup-key", UUID.randomUUID());
-        assertThatThrownBy(() -> paymentService.processPayment(senderId, different))
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, different, SignedRequests.any(), true))
                 .isInstanceOf(IdempotencyKeyReusedException.class);
 
         verifyNoInteractions(restClient);
@@ -210,7 +223,7 @@ class PaymentServiceUnitTest {
         when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "raced-key"))
                 .thenReturn(Optional.empty(), Optional.of(winner));
 
-        assertThat(paymentService.processPayment(senderId, request)).isSameAs(winner);
+        assertThat(paymentService.processPayment(senderId, request, SignedRequests.any(), true)).isSameAs(winner);
 
         verify(velocityLimiter).lock(senderId);
         verify(velocityLimiter, never()).check(any(), any());
@@ -230,7 +243,7 @@ class PaymentServiceUnitTest {
         doThrow(new VelocityLimitExceededException(VelocityLimit.PAYMENT_COUNT))
                 .when(velocityLimiter).check(senderId, request);
 
-        assertThatThrownBy(() -> paymentService.processPayment(senderId, request))
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, request, SignedRequests.any(), true))
                 .isInstanceOf(VelocityLimitExceededException.class);
 
         verify(paymentRepository, never()).saveAndFlush(any());
@@ -264,7 +277,7 @@ class PaymentServiceUnitTest {
         when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "ok-key")).thenReturn(Optional.empty());
         stubInsert();
 
-        paymentService.processPayment(senderId, request);
+        paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
         verify(paymentRepository).saveAndFlush(paymentCaptor.capture());
@@ -300,7 +313,7 @@ class PaymentServiceUnitTest {
         when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "deposit-key")).thenReturn(Optional.empty());
         stubInsert();
 
-        paymentService.processPayment(senderId, request);
+        paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
         verify(paymentRepository).saveAndFlush(paymentCaptor.capture());
@@ -328,7 +341,7 @@ class PaymentServiceUnitTest {
         when(paymentRepository.findByUserIdAndIdempotencyKey(senderId, "withdrawal-key")).thenReturn(Optional.empty());
         stubInsert();
 
-        paymentService.processPayment(senderId, request);
+        paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         ArgumentCaptor<Payment> paymentCaptor = ArgumentCaptor.forClass(Payment.class);
         verify(paymentRepository).saveAndFlush(paymentCaptor.capture());
@@ -356,7 +369,7 @@ class PaymentServiceUnitTest {
 
         when(paymentRepository.saveAndFlush(any(Payment.class))).thenThrow(exception);
 
-        assertThat(paymentService.processPayment(senderId, request)).isSameAs(winner);
+        assertThat(paymentService.processPayment(senderId, request, SignedRequests.any(), true)).isSameAs(winner);
 
         verify(paymentRepository).saveAndFlush(any(Payment.class));
         verifyNoInteractions(restClient);
@@ -380,7 +393,7 @@ class PaymentServiceUnitTest {
 
         when(paymentRepository.saveAndFlush(any(Payment.class))).thenThrow(exception);
 
-        assertThatThrownBy(() -> paymentService.processPayment(senderId, request))
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, request, SignedRequests.any(), true))
                 .isSameAs(exception);
 
         verifyNoInteractions(restClient);
@@ -402,7 +415,7 @@ class PaymentServiceUnitTest {
         stubInsert();
         when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
-        paymentService.processPayment(senderId, request);
+        paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         verify(paymentRepository).save(argThat(payment ->
                 payment.getStatus() == PaymentStatus.FAILED && "Risk rejected: fraud".equals(payment.getErrorMessage())));
@@ -425,7 +438,7 @@ class PaymentServiceUnitTest {
         stubInsert();
         when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
-        paymentService.processPayment(senderId, request);
+        paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         verify(paymentRepository).save(argThat(payment ->
                 payment.getStatus() == PaymentStatus.FAILED && "Risk rejected: Risk Service Unavailable".equals(payment.getErrorMessage())));
@@ -448,7 +461,7 @@ class PaymentServiceUnitTest {
         stubInsert();
         when(paymentRepository.save(any(Payment.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
-        paymentService.processPayment(senderId, request);
+        paymentService.processPayment(senderId, request, SignedRequests.any(), true);
 
         verify(paymentRepository).save(argThat(payment ->
                 payment.getStatus() == PaymentStatus.MANUAL_REVIEW &&
@@ -475,7 +488,7 @@ class PaymentServiceUnitTest {
         doThrow(new RuntimeException("strategy failed"))
                 .when(transferStrategy).execute(any(Payment.class), eq(request));
 
-        assertThatThrownBy(() -> paymentService.processPayment(senderId, request))
+        assertThatThrownBy(() -> paymentService.processPayment(senderId, request, SignedRequests.any(), true))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("strategy failed");
 
@@ -570,10 +583,12 @@ class PaymentServiceUnitTest {
 
         PaymentServiceImp service = new PaymentServiceImp(
                 paymentRepository,
+                signatureRepository,
                 List.of(),
                 restClient,
                 tx,
                 velocityLimiter,
+                approvalPolicy,
                 meterRegistry
         );
 

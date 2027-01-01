@@ -12,6 +12,7 @@ import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
 import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import org.example.authorizationservice.approval.PaymentApprovalProperties;
 import org.example.authorizationservice.core.config.InternalTokenProperties;
 import org.example.authorizationservice.core.exception.UnknownResourceException;
 import org.example.authorizationservice.model.UserEntity;
@@ -26,8 +27,10 @@ import org.junit.jupiter.api.Test;
 import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.security.oauth2.core.ClientAuthenticationMethod;
 import org.springframework.security.oauth2.core.OAuth2AccessToken;
+import org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
 import org.springframework.security.oauth2.server.authorization.OAuth2Authorization;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationCode;
 import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
 import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.client.RegisteredClient;
@@ -86,7 +89,8 @@ class TokenExchangeServiceTest {
                 new DpopProofVerifier(),
                 new NimbusJwtEncoder(new ImmutableJWKSet<>(new JWKSet(signingKey))),
                 AuthorizationServerSettings.builder().issuer(ISSUER).build(),
-                new InternalTokenProperties(TTL, Set.of("ledger-service", "payment-service")));
+                new InternalTokenProperties(TTL, Set.of("ledger-service", "payment-service")),
+                new PaymentApprovalProperties(Duration.ofMinutes(5), "payment-service"));
 
         when(registeredClientRepository.findById(client.getId())).thenReturn(client);
         when(userRepository.findByUsername(USERNAME)).thenReturn(Optional.of(user(true)));
@@ -123,6 +127,16 @@ class TokenExchangeServiceTest {
         assertThat(Duration.between(issuedAt, expiresAt)).isEqualTo(TTL);
         assertThat(resolved.getCnfJkt()).isEqualTo(jkt);
         assertThat(resolved.getExpiresAt().getSeconds()).isEqualTo(expiresAt.getEpochSecond());
+    }
+
+    /** The access token here is new, as after a refresh. Only the approval is old. */
+    @Test
+    void approvalEndsFiveMinutesAfterTheUsersDecision() throws Exception {
+        storeApproval(Instant.now().minus(Duration.ofMinutes(4)));
+        assertThat(claimsForPaymentService().getClaim("authorization_details")).isNotNull();
+
+        storeApproval(Instant.now().minus(Duration.ofMinutes(5)));
+        assertThat(claimsForPaymentService().getClaim("authorization_details")).isNull();
     }
 
     @Test
@@ -231,6 +245,27 @@ class TokenExchangeServiceTest {
                 .build();
 
         when(authorizationService.findByToken(OPAQUE_TOKEN, OAuth2TokenType.ACCESS_TOKEN)).thenReturn(authorization);
+    }
+
+    private JWTClaimsSet claimsForPaymentService() throws Exception {
+        return SignedJWT.parse(service.exchange(OPAQUE_TOKEN, validProof(), "payment-service")
+                .getResolved().getAccessToken()).getJWTClaimsSet();
+    }
+
+    private void storeApproval(Instant approvedAt) {
+        storeAuthorization(Instant.now().plus(Duration.ofMinutes(5)), false, Map.of("jkt", jkt));
+        OAuth2Authorization login = authorizationService.findByToken(OPAQUE_TOKEN, OAuth2TokenType.ACCESS_TOKEN);
+        OAuth2AuthorizationRequest request = OAuth2AuthorizationRequest.authorizationCode()
+                .authorizationUri(ISSUER + "/oauth2/authorize").clientId("demo-client")
+                .additionalParameters(Map.of("authorization_details", """
+                        [{"type": "withdrawal", "idempotencyKey": "key-1", "amount": "2500", "currency": "EUR"}]"""))
+                .build();
+
+        when(authorizationService.findByToken(OPAQUE_TOKEN, OAuth2TokenType.ACCESS_TOKEN)).thenReturn(
+                OAuth2Authorization.from(login)
+                        .attribute(OAuth2AuthorizationRequest.class.getName(), request)
+                        .token(new OAuth2AuthorizationCode("code", approvedAt, approvedAt.plusSeconds(60)))
+                        .build());
     }
 
     private static UserEntity user(boolean enabled) {

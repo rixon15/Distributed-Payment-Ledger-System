@@ -91,6 +91,38 @@ class JwtTokenVerifierTest {
     }
 
     @Test
+    void readsTheThumbprintOfTheClientsKey() throws Exception {
+        String bound = sign(KEY, claims(NOW).claim("cnf", Map.of("jkt", "thumbprint")).build());
+
+        assertThat(verifier.verify(bound).keyThumbprint()).isEqualTo("thumbprint");
+        assertThat(verifier.verify(sign(KEY, claims(NOW).build())).keyThumbprint()).isNull();
+    }
+
+    @Test
+    void rejectsAKeyBindingItCannotRead() {
+        for (Object cnf : List.of("thumbprint", Map.of(), Map.of("jkt", 1), Map.of("jkt", " "), Map.of("x5t#S256", "a"))) {
+            assertRejected(sign(KEY, claims(NOW).claim("cnf", cnf).build()), "cnf claim must");
+        }
+    }
+
+    @Test
+    void readsWhatTheUserAgreedTo() throws Exception {
+        List<Map<String, Object>> details = List.of(Map.of("type", "transfer", "amount", "10.50"));
+
+        assertThat(verifier.verify(sign(KEY, claims(NOW).claim("authorization_details", details).build()))
+                .authorizationDetails()).isEqualTo(details);
+        assertThat(verifier.verify(sign(KEY, claims(NOW).build())).authorizationDetails()).isEmpty();
+    }
+
+    @Test
+    void rejectsAuthorizationDetailsOfAnotherShape() {
+        for (Object details : List.of("transfer", Map.of("type", "transfer"), List.of("transfer"))) {
+            assertRejected(sign(KEY, claims(NOW).claim("authorization_details", details).build()),
+                    "authorization_details claim must");
+        }
+    }
+
+    @Test
     void rejectsMissingOrWrongTokenType() {
         assertRejected(sign(KEY, header(KEY).type(null).build(), claims(NOW).build()), "typ");
         assertRejected(sign(KEY, header(KEY).type(JOSEObjectType.JWT).build(), claims(NOW).build()), "typ");

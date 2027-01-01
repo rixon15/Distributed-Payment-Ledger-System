@@ -1,6 +1,7 @@
 insert into users (
     id,
     username,
+    display_name,
     password_hash,
     enabled,
     account_non_locked,
@@ -12,6 +13,7 @@ insert into users (
 values (
            '11111111-1111-1111-1111-111111111111',
            'demo-user',
+           'Alice Demo',
            '{noop}demo-password',
            true,
            true,

@@ -1,5 +1,6 @@
 package org.example.paymentservice.integration.ledgerresult;
 
+import org.example.paymentservice.support.SignedRequests;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
@@ -308,7 +309,7 @@ class LedgerResultIntegrationTest extends AbstractIntegrationTest {
     private Payment submitDeposit() {
         String key = "deposit-" + UUID.randomUUID();
         return paymentService.processPayment(UUID.randomUUID(),
-                new PaymentRequest(null, key, PaymentType.DEPOSIT, new BigDecimal("50.0000"), "USD"));
+                new PaymentRequest(null, key, PaymentType.DEPOSIT, new BigDecimal("50.0000"), "USD"), SignedRequests.any(), true);
     }
 
     private UUID saveStuckPayment(PaymentStatus status) {

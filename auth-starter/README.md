@@ -41,6 +41,8 @@ The failure reason is logged at WARN on the server and never sent to the caller.
 | Required claims | `sub`, `exp`, `iat`, `jti` |
 | `exp` / `nbf` | with clock skew |
 | `iat` | not in the future, and not older than `max-token-age` (with clock skew), whatever `exp` says |
+| `authorization_details` | optional, must be an array of objects. Exposed as `principal.authorizationDetails()`; what they mean is up to the service |
+| `cnf.jkt` | optional, but a `cnf` without a `jkt` is refused. Exposed as `principal.keyThumbprint()`; the starter itself checks no client signature |
 | `scope` | parsed as a space-delimited string (RFC 9068) or a JSON array (Spring Authorization Server) |
 
 This is stricter than Spring Security's `NimbusJwtDecoder` defaults, which only check `exp`/`nbf` and, when configured,
@@ -189,7 +191,7 @@ payment-service. The table says which layer stops which attacker.
 | Authorization server outage | Starter: cached keys for `outage-tolerance` | afterwards `UNAVAILABLE`, never allow-all |
 | Misconfiguration (missing issuer or audience, weak algorithm) | Starter: startup failure | |
 | Token leaks through service logs | Starter strips the `authorization` header | failure reasons are logged server-side only, never returned |
-| Compromised gateway | **Partly**: token design bounds it; payment content is not covered by this starter | the gateway relays identities but can't mint them (authorization-service signs every token), so the blast radius is the users active during the compromise, for their token lifetimes. It can still alter what those users submit; binding payment content (RAR dynamic linking, client-signed payment intents) is planned in the gateway PR |
+| Compromised gateway | **Partly**: token design bounds it; payment content is not covered by this starter | the gateway relays identities but can't mint them (authorization-service signs every token), so the blast radius is the users active during the compromise, for their token lifetimes. What those users submit is protected separately: payment-service checks the client's own signature against `keyThumbprint()` |
 
 ### Rejected designs
 

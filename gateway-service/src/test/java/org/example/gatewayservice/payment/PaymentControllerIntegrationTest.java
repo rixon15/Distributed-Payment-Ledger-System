@@ -1,6 +1,12 @@
 package org.example.gatewayservice.payment;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.jwk.Curve;
+import com.nimbusds.jose.jwk.ECKey;
+import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.grpc.*;
@@ -8,6 +14,7 @@ import io.grpc.stub.StreamObserver;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.example.gatewayservice.auth.InternalToken;
 import org.example.gatewayservice.auth.PhantomTokenResolver;
+import org.example.gatewayservice.support.DpopProofs;
 import org.example.gatewayservice.support.OpenApiSpec;
 import org.example.grpc.common.CurrencyType;
 import org.example.grpc.common.Money;
@@ -39,6 +46,11 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -65,6 +77,12 @@ class PaymentControllerIntegrationTest {
     private static final String TRANSFER = """
             {"receiverId": "22222222-2222-2222-2222-222222222222", "amount": "10.50", "currency": "USD"}
             """;
+
+    /** Passed on without being looked at, so they needn't be valid. */
+    private static final String SIGNATURE_INPUT = "sig1=(\"@method\");created=1";
+    private static final String SIGNATURE = "sig1=:AQ==:";
+    private static final ECKey KEY = key();
+    private static final String PROOF = proof();
 
     private static final FakePaymentService PAYMENTS = new FakePaymentService();
     private static final Server SERVER = startServer();
@@ -105,8 +123,13 @@ class PaymentControllerIntegrationTest {
                 .andExpect(content().json("{\"id\": \"" + ID + "\", \"status\": \"PENDING\"}",
                         JsonCompareMode.STRICT));
 
-        assertThat(PAYMENTS.received).containsExactly(SubmitTransferRequest.newBuilder()
-                .setReceiverId(RECEIVER).setIdempotencyKey("key-1").setAmount(usd("10.50")).setMaxWaitMs(300).build());
+        // Byte for byte, or the signature would no longer match
+        assertThat(PAYMENTS.received).containsExactly(SubmitPaymentRequest.newBuilder().setMaxWaitMs(300)
+                .setSignedRequest(SignedHttpRequest.newBuilder()
+                        .setTargetUri("http://localhost:8080/v1/transfers").setIdempotencyKey("key-1")
+                        .setBody(ByteString.copyFromUtf8(TRANSFER))
+                        .setSignatureInput(SIGNATURE_INPUT).setSignature(SIGNATURE)
+                        .setPublicKey(KEY.toPublicJWK().toJSONString())).build());
     }
 
     @Test
@@ -128,15 +151,14 @@ class PaymentControllerIntegrationTest {
     }
 
     @Test
-    void depositAndWithdrawal_reachTheirOwnMethods() throws Exception {
+    void theUrlIsPassedOnAsTheClientSignedIt() throws Exception {
         String body = "{\"amount\": \"20\", \"currency\": \"USD\"}";
 
         submit("/v1/deposits", body).andExpect(status().isAccepted());
-        submit("/v1/withdrawals", body).andExpect(status().isAccepted());
+        submit("/v1/withdrawals?a=%20b", body).andExpect(status().isAccepted());
 
-        assertThat(PAYMENTS.received).containsExactly(
-                SubmitDepositRequest.newBuilder().setIdempotencyKey("key-1").setAmount(usd("20")).setMaxWaitMs(300).build(),
-                SubmitWithdrawalRequest.newBuilder().setIdempotencyKey("key-1").setAmount(usd("20")).setMaxWaitMs(300).build());
+        assertThat(PAYMENTS.received).extracting(request -> request.getSignedRequest().getTargetUri()).containsExactly(
+                "http://localhost:8080/v1/deposits", "http://localhost:8080/v1/withdrawals?a=%20b");
     }
 
     @ParameterizedTest
@@ -192,6 +214,19 @@ class PaymentControllerIntegrationTest {
                 .andExpect(status().isUnprocessableContent())
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
                 .andExpect(jsonPath("$.code").value("idempotency_key_reused"));
+    }
+
+    @Test
+    void paymentThatNeedsAnApproval_is403_andSaysWhatToDo() throws Exception {
+        PAYMENTS.answer = observer -> complete(observer, SubmitPaymentResponse.newBuilder().setApprovalRequired(
+                ApprovalRequired.newBuilder().setReason(ApprovalReason.NEW_RECEIVER)).build());
+
+        submit("/v1/transfers", TRANSFER)
+                .andExpect(status().isForbidden())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.code").value("approval_required"))
+                .andExpect(jsonPath("$.detail").value(containsString("haven't paid this receiver before")))
+                .andExpect(jsonPath("$.detail").value(containsString("send the same request again")));
     }
 
     @Test
@@ -252,6 +287,34 @@ class PaymentControllerIntegrationTest {
     }
 
     @Test
+    void unsignedPayment_is400_andNamesWhatIsMissing() throws Exception {
+        mockMvc.perform(authenticated(MockMvcRequestBuilders.post("/v1/transfers")).header("Idempotency-Key", "key-1")
+                        .header("Signature", SIGNATURE).contentType(MediaType.APPLICATION_JSON).content(TRANSFER))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value(
+                        "Payments must be signed. Missing headers: Signature-Input, Content-Digest"));
+
+        assertThat(PAYMENTS.received).isEmpty();
+    }
+
+    @Test
+    void wrongContentDigest_is400() throws Exception {
+        mockMvc.perform(signed("/v1/transfers", TRANSFER, digest(TRANSFER + " ")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value(containsString("Content-Digest")));
+
+        assertThat(PAYMENTS.received).isEmpty();
+    }
+
+    @Test
+    void severalSignatures_arePassedOnTogether_soNoneIsSilentlyDropped() throws Exception {
+        mockMvc.perform(signed("/v1/transfers", TRANSFER, digest(TRANSFER)).header("Signature", "sig2=:Ag==:"));
+
+        assertThat(PAYMENTS.received.getFirst().getSignedRequest().getSignature())
+                .isEqualTo(SIGNATURE + ", sig2=:Ag==:");
+    }
+
+    @Test
     void missingIdempotencyKey_is400() throws Exception {
         mockMvc.perform(authenticated(MockMvcRequestBuilders.post("/v1/transfers"))
                         .contentType(MediaType.APPLICATION_JSON).content(TRANSFER))
@@ -302,8 +365,19 @@ class PaymentControllerIntegrationTest {
     }
 
     private ResultActions submit(String path, String body) throws Exception {
-        return mockMvc.perform(authenticated(MockMvcRequestBuilders.post(path))
-                .header("Idempotency-Key", "key-1").contentType(MediaType.APPLICATION_JSON).content(body));
+        return mockMvc.perform(signed(path, body, digest(body)));
+    }
+
+    private static MockHttpServletRequestBuilder signed(String path, String body, String digest) {
+        return authenticated(MockMvcRequestBuilders.post(URI.create(path)))
+                .header("Idempotency-Key", "key-1").header("Content-Digest", digest)
+                .header("Signature-Input", SIGNATURE_INPUT).header("Signature", SIGNATURE)
+                .contentType(MediaType.APPLICATION_JSON).content(body);
+    }
+
+    private static String digest(String body) throws Exception {
+        return "sha-256=:" + Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("SHA-256").digest(body.getBytes(StandardCharsets.UTF_8))) + ":";
     }
 
     private ResultActions lookUp(String id) throws Exception {
@@ -312,7 +386,7 @@ class PaymentControllerIntegrationTest {
 
     private static MockHttpServletRequestBuilder authenticated(
             MockHttpServletRequestBuilder request) {
-        return request.header("Authorization", "DPoP opaque-token").header("DPoP", "proof");
+        return request.header("Authorization", "DPoP opaque-token").header("DPoP", PROOF);
     }
 
     private static Money usd(String amount) {
@@ -331,6 +405,22 @@ class PaymentControllerIntegrationTest {
     private static <T> void complete(StreamObserver<T> observer, T answer) {
         observer.onNext(answer);
         observer.onCompleted();
+    }
+
+    private static ECKey key() {
+        try {
+            return new ECKeyGenerator(Curve.P_256).generate();
+        } catch (JOSEException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String proof() {
+        try {
+            return DpopProofs.proof(KEY, JWSAlgorithm.ES256, "POST", "http://localhost", Instant.now(), "opaque-token");
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static Server startServer() {
@@ -353,24 +443,12 @@ class PaymentControllerIntegrationTest {
 
     private static class FakePaymentService extends PaymentServiceGrpc.PaymentServiceImplBase {
 
-        private final List<Object> received = new CopyOnWriteArrayList<>();
+        private final List<SubmitPaymentRequest> received = new CopyOnWriteArrayList<>();
         private volatile Consumer<StreamObserver<SubmitPaymentResponse>> answer;
         private volatile PaymentStatus status = PaymentStatus.COMPLETED;
 
         @Override
-        public void submitTransfer(SubmitTransferRequest request, StreamObserver<SubmitPaymentResponse> observer) {
-            received.add(request);
-            answer.accept(observer);
-        }
-
-        @Override
-        public void submitDeposit(SubmitDepositRequest request, StreamObserver<SubmitPaymentResponse> observer) {
-            received.add(request);
-            answer.accept(observer);
-        }
-
-        @Override
-        public void submitWithdrawal(SubmitWithdrawalRequest request, StreamObserver<SubmitPaymentResponse> observer) {
+        public void submitPayment(SubmitPaymentRequest request, StreamObserver<SubmitPaymentResponse> observer) {
             received.add(request);
             answer.accept(observer);
         }

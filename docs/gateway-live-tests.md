@@ -74,11 +74,22 @@ Debezium and restarts the two Redis containers). The rest are done by hand.
 
 ## 5. Tamper resistance (PR C)
 
-- [ ] Signed transfer with the amount or receiver changed afterwards → refused
-- [ ] Consent screen shows the exact amount and receiver
-- [ ] Approval for one transfer used for a different one → refused
+- [ ] **auto** Unsigned, changed after signing, reused with a new idempotency key, signed by someone else, older than
+      60s, or a deposit sent as a withdrawal → 400, no money moved
+- [ ] **auto** The untouched request still goes through, and its signature is stored in `payment_signatures`
+- [ ] `payment-service` logged a `SECURITY:` line for each refused signature
 
-## 6. After every run
+## 6. Approved payments (PR C)
+
+- [ ] **auto** New receiver, or a large amount to a known one → 403 `approval_required`
+- [ ] **auto** The approval page shows the exact amount and the receiver's name
+- [ ] **auto** Cancelled → no token; wrong password → asked again
+- [ ] **auto** Approval used with another key or amount → 403; used twice → the same payment
+- [ ] Approve, wait 5 minutes, then pay → 403
+- [ ] Look at the page in a browser, on a phone-sized window too
+- [ ] `authorization-service` logged a `SECURITY:` line for the wrong password
+
+## 7. After every run
 
 - [ ] For every account: Redis `snapshot + pending delta` equals the Postgres balance. A known gap: a transaction that
       ends up in the ledger's stream DLQ leaves its delta in Redis

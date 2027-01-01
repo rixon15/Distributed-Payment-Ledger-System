@@ -119,9 +119,11 @@ sequenceDiagram
     participant Redis
     participant Ledger as Ledger Service
     participant DB_L as Ledger DB
-    GW ->> Pay: gRPC SubmitTransfer (user from the internal JWT)
+    GW ->> Pay: gRPC SubmitPayment (user from the internal JWT)
     activate Pay
-    Pay ->> DB_P: Insert Payment (PENDING), unique per user and idempotency key
+    Pay ->> Pay: Check the user's signature, read the payment from the signed bytes
+    Pay ->> DB_P: Check velocity limits and whether the user must approve it first
+    Pay ->> DB_P: Insert Payment (PENDING) & signature, unique per user and idempotency key
     Pay ->> Risk: POST /evaluate
     Risk -->> Pay: 200 OK (APPROVED)
     Pay ->> DB_P: Save Payment (AUTHORIZED) & Outbox Event
@@ -196,9 +198,9 @@ sequenceDiagram
 ## Payment Service (Orchestrator)
 
 * Handles:
-    * request validation
+    * request validation, including the user's signature on every payment
     * idempotency
-    * velocity limits
+    * velocity limits, and which payments the user must approve
     * external integrations
 * Produces **reliable outbox events**
 
@@ -224,12 +226,19 @@ They limit what someone can do with a stolen session. Every window is rolling, a
 * Repeating a request with its idempotency key doesn't count again; deposits don't count at all
 * Every refusal is logged with `SECURITY:` and counted in the metric `payments.velocity.refused`
 
+### Approvals
+
+Transfers to a new receiver, and more than 2,000 per currency within 24 hours, need the user's approval with their
+password. How it works, and what it protects against: [Approved payments](gateway-service/README.md#approved-payments).
+
 ### Data Model
 
 | Table         |          Purpose          |
 |---------------|:-------------------------:|
 | payments      | Immutable business events |
 | outbox_events | Reliable event publishing |
+| payment_signatures | What the user signed for each payment, insert-only |
+| payment_reviews | Decisions by operators |
 
 ## Ledger Service (Source of Truth)
 
@@ -263,6 +272,7 @@ Design, error mapping and threat model: [gateway-service/README.md](gateway-serv
 ## Authorization Service
 
 * OAuth2 login: PAR, PKCE, `private_key_jwt`, DPoP
+* Asks the user to approve payments, showing the exact amount and receiver (RFC 9396)
 * Issues opaque tokens to clients and single-audience JWTs to the gateway
 * Signing keys with scheduled rotation
 

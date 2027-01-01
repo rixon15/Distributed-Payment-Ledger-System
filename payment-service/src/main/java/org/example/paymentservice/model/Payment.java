@@ -64,6 +64,10 @@ public class Payment {
     @Enumerated(EnumType.STRING)
     private CurrencyType currency;
 
+    /** The user approved exactly this payment with their password. Doesn't say whether it was necessary. */
+    @Column(nullable = false, updatable = false)
+    private boolean approved;
+
     @Column(nullable = false)
     @Enumerated(EnumType.STRING)
     private PaymentStatus status;

@@ -1,5 +1,6 @@
 package org.example.paymentservice.integration.velocity;
 
+import org.example.paymentservice.support.SignedRequests;
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import org.example.paymentservice.core.exception.VelocityLimitExceededException;
@@ -222,7 +223,7 @@ class VelocityLimitIntegrationTest extends AbstractIntegrationTest {
 
     private Payment pay(UUID userId, PaymentType type, UUID receiver, String key, String amount, String currency) {
         return paymentService.processPayment(userId,
-                new PaymentRequest(receiver, key, type, new BigDecimal(amount), currency));
+                new PaymentRequest(receiver, key, type, new BigDecimal(amount), currency), SignedRequests.any(), true);
     }
 
     private static void stubRisk(String status) {

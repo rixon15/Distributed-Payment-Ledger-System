@@ -1,5 +1,6 @@
 package org.example.paymentservice.chaos.redis;
 
+import org.example.paymentservice.support.SignedRequests;
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import eu.rekawek.toxiproxy.Proxy;
@@ -131,7 +132,7 @@ class RedisChaosTest {
     /** Pays, waits for the result, lets the ledger answer meanwhile, and returns how long the wait took. */
     private Duration timeToResult(Duration maxWait) throws Exception {
         Payment payment = paymentService.processPayment(UUID.randomUUID(), new PaymentRequest(
-                UUID.randomUUID(), "key-1", PaymentType.TRANSFER, new BigDecimal("10"), "USD"));
+                UUID.randomUUID(), "key-1", PaymentType.TRANSFER, new BigDecimal("10"), "USD"), SignedRequests.any(), true);
 
         try (ExecutorService callers = Executors.newSingleThreadExecutor()) {
             long start = System.nanoTime();

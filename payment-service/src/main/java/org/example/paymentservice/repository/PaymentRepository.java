@@ -51,6 +51,15 @@ public interface PaymentRepository extends JpaRepository<Payment, UUID> {
     BigDecimal sumOutgoingSince(@Param("userId") UUID userId, @Param("currency") CurrencyType currency,
                                 @Param("since") LocalDateTime since);
 
+    /** The part of {@link #sumOutgoingSince} that the user was never asked about. */
+    @Query("""
+            SELECT coalesce(sum(p.amount), 0) FROM Payment p
+            WHERE p.userId = :userId AND p.createdAt > :since AND p.type <> PaymentType.DEPOSIT
+            AND p.currency = :currency AND p.status <> PaymentStatus.FAILED AND p.approved = false
+            """)
+    BigDecimal sumUnapprovedOutgoingSince(@Param("userId") UUID userId, @Param("currency") CurrencyType currency,
+                                          @Param("since") LocalDateTime since);
+
     @Query("""
             SELECT coalesce(sum(p.amount), 0) FROM Payment p
             WHERE p.userId = :userId AND p.receiverId = :receiverId AND p.type = PaymentType.TRANSFER

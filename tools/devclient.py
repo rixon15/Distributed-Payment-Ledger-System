@@ -57,6 +57,7 @@ USERS = {
     "dev-carol": ("33333333-3333-3333-3333-333333333333", "dev-password"),
     "dev-dave": ("44444444-4444-4444-4444-444444444444", "dev-password"),  # has no accounts
 }
+DISPLAY_NAMES = {"dev-bob": "Bob Demo", "dev-carol": "Carol Demo", "dev-dave": "Dave Demo"}  # on the approval page
 BANK_DECLINES = "13.13"  # see MockBankController
 WORLD = "00000000-0000-0000-0000-000000000000"
 PENDING = "00000000-0000-0000-0000-000000000001"
@@ -113,6 +114,16 @@ class DpopKey:
             claims["ath"] = sha256_b64(access_token)
         return sign_jwt({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.jwk}, claims, self._sign)
 
+    def sign_payment(self, url, body, key, age=0):
+        """RFC 9421: headers that prove this key asked for exactly this payment."""
+        digest = f"sha-256=:{base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()}:"
+        params = ('("@method" "@target-uri" "content-digest" "idempotency-key")'
+                  f';created={int(time.time()) - age};tag="payment-request"')
+        signed = "\n".join(('"@method": POST', f'"@target-uri": {url}', f'"content-digest": {digest}',
+                            f'"idempotency-key": {key}', f'"@signature-params": {params}'))
+        signature = base64.b64encode(self._sign(signed.encode())).decode()
+        return {"Content-Digest": digest, "Signature-Input": f"sig1={params}", "Signature": f"sig1=:{signature}:"}
+
 
 # --- HTTP -----------------------------------------------------------------------------------------------------------
 
@@ -162,6 +173,30 @@ class HiddenFields(html.parser.HTMLParser):
             self.fields[attrs["name"]] = attrs.get("value", "")
 
 
+def approval_of(path, body, key):
+    """RFC 9396: names the payment by its idempotency key, so that the approval can't be used for another one."""
+    payment = {"type": {"/v1/transfers": "transfer", "/v1/withdrawals": "withdrawal"}[path], "idempotencyKey": key}
+    return {"authorization_details": json.dumps([payment | json.loads(body)])}
+
+
+class ApprovalPage:
+    """What the user does on authorization-service's page: read it, enter the password, press a button."""
+
+    def __init__(self, passwords=(None,), decision="approve"):
+        self.passwords, self.decision, self.shown = passwords, decision, []  # None stands for the right password
+
+    def answer(self, redirect, opener):
+        for password in self.passwords:
+            url = urllib.parse.urljoin(AUTH, redirect.headers["Location"] or "")
+            if "/payment-approval" not in url:
+                raise SystemExit(f"Expected the approval page, not HTTP {redirect.status} {url.split('?')[0]}")
+            page = expect(send("GET", url, {"Accept": "text/html"}, opener=opener), 200, "Approval page").body
+            self.shown.append(page)
+            redirect = send("POST", f"{AUTH}/oauth2/authorize", {"Accept": "text/html"}, opener=opener, form={
+                **HiddenFields(page).fields, "decision": self.decision, "password": password or self.right_password})
+        return redirect
+
+
 class Client:
     """The registered OAuth client: publishes its public key and proves its identity with private_key_jwt."""
 
@@ -202,13 +237,26 @@ class Client:
 
     def login(self, username):
         """PAR -> login form -> authorization code -> DPoP-bound access token."""
+        return self._authorize(username, {}, lambda redirect, opener: redirect)
+
+    def approve(self, username, path, body, key):
+        """The same, but the user approves one payment on the way. The token is good for that payment."""
+        return self.answer_page(username, path, body, key, ApprovalPage())
+
+    def answer_page(self, username, path, body, key, page):
+        """Returns None if the user cancelled."""
+        page.right_password = USERS[username][1]
+        return self._authorize(username, approval_of(path, body, key), page.answer)
+
+    def _authorize(self, username, extra, continue_from):
         key, verifier, state = DpopKey(), secrets.token_urlsafe(48), secrets.token_urlsafe(16)
         opener = urllib.request.build_opener(
             NoRedirect, urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
         pushed = expect(send("POST", f"{AUTH}/oauth2/par", form=self._authenticated({
             "response_type": "code", "redirect_uri": REDIRECT_URI, "scope": "profile", "state": state,
-            "code_challenge": sha256_b64(verifier), "code_challenge_method": "S256"}, "/oauth2/par")), 201, "PAR").json()
+            "code_challenge": sha256_b64(verifier), "code_challenge_method": "S256", **extra}, "/oauth2/par")),
+            201, "PAR").json()
 
         authorize = f"{AUTH}/oauth2/authorize?" + urllib.parse.urlencode(
             {"client_id": CLIENT_ID, "request_uri": pushed["request_uri"]})
@@ -221,8 +269,10 @@ class Client:
             raise SystemExit(f"Login refused for {username}. Did you run 'seed'?")
 
         resumed = urllib.parse.urljoin(AUTH, logged_in.headers["Location"])
-        redirect = expect(send("GET", resumed, page, opener=opener), 303, "Authorization code")
+        redirect = expect(continue_from(send("GET", resumed, page, opener=opener), opener), 303, "Authorization code")
         answer = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(redirect.headers["Location"]).query))
+        if answer.get("error") == "access_denied":
+            return None
         if "code" not in answer or answer.get("state") != state or answer.get("iss") != self.issuer:
             raise SystemExit(f"Unexpected authorization response: {sorted(answer)} {answer.get('error', '')}")
 
@@ -242,18 +292,23 @@ class Session:
     def __init__(self, token, key):
         self.token, self.key = token, key
 
-    def request(self, method, path, proof=None, scheme="DPoP", body=None, key=None):
+    def request(self, method, path, proof=None, scheme="DPoP", body=None, key=None, signature=None):
+        """A request with an idempotency key is a payment, and is signed unless the caller brings signature headers."""
         url = GATEWAY + path
         headers = {"Authorization": f"{scheme} {self.token}", "DPoP": proof or self.key.proof(method, url, self.token)}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if key is not None:
             headers["Idempotency-Key"] = key
+            headers |= self.key.sign_payment(url, body or "", key) if signature is None else signature
         return send(method, url, headers, data=body.encode() if body is not None else None)
 
     def pay(self, path, amount, receiver=None, key=None):
-        fields = {"amount": amount, "currency": "USD"} | ({"receiverId": receiver} if receiver else {})
-        return self.request("POST", path, body=json.dumps(fields), key=key or str(uuid.uuid4()))
+        return self.request("POST", path, body=payment_body(amount, receiver), key=key or str(uuid.uuid4()))
+
+
+def payment_body(amount, receiver=None):
+    return json.dumps({"amount": amount, "currency": "USD"} | ({"receiverId": receiver} if receiver else {}))
 
 
 # --- Internal gRPC, to test what the services refuse when the gateway is bypassed -------------------------------------
@@ -358,11 +413,12 @@ def gateway_redis_keys():
 # --- Commands -------------------------------------------------------------------------------------------------------
 
 def seed(_):
-    users = ",\n".join(f"('{uid}', '{name}', '{{noop}}{password}', true, true, true, true, now(), now())"
+    users = ",\n".join(f"('{uid}', '{name}', '{DISPLAY_NAMES[name]}', '{{noop}}{password}', true, true, true, "
+                       "true, now(), now())"
                        for name, (uid, password) in USERS.items() if name != "demo-user")
     added_users = psql("auth_db", f"""
-        INSERT INTO users (id, username, password_hash, enabled, account_non_locked, account_non_expired,
-                           credentials_non_expired, created_at, updated_at)
+        INSERT INTO users (id, username, display_name, password_hash, enabled, account_non_locked,
+                           account_non_expired, credentials_non_expired, created_at, updated_at)
         VALUES {users} ON CONFLICT DO NOTHING RETURNING username;""").split()
 
     accounts = ",\n".join(f"(gen_random_uuid(), '{uid}', '{name}', '{kind}', '{currency}', {balance}, '{status}', "
@@ -391,7 +447,9 @@ def request(args):
     key = args.key or (str(uuid.uuid4()) if args.body is not None else None)
     if key:
         print(f"Idempotency-Key: {key}")
-    response = Client().login(args.user).request(args.method.upper(), args.path, body=args.body, key=key)
+    client = Client()
+    session = client.approve(args.user, args.path, args.body, key) if args.approve else client.login(args.user)
+    response = session.request(args.method.upper(), args.path, body=args.body, key=key)
     print(f"HTTP {response.status}")
     if location := response.headers.get("Location"):
         print(f"Location: {location}")
@@ -493,7 +551,13 @@ def check(args):
     checks.that("gateway Redis: no readable token in any key",
                 not any(s.token in key for key in keys for s in (alice, bob, carol, dave)), "a key contains a token")
 
-    payment_checks(checks, alice, bob)
+    # In the dev profile a receiver is known from the first completed transfer on, and that one needs an approval
+    for name, receiver in (("demo-user", "dev-bob"), ("dev-bob", "demo-user")):
+        result = finish(*pay_approved(client, name, "/v1/transfers", "0.01", USERS[receiver][0]))
+        if result != ("COMPLETED", None):
+            raise SystemExit(f"The approved first transfer from {name} to {receiver} failed: {result}")
+
+    payment_checks(checks, client, alice, bob)
 
     if args.outages:
         checks.section("3. Outages")
@@ -542,7 +606,13 @@ def total_money():
     return psql("ledger_db", "SELECT currency, sum(balance) FROM accounts GROUP BY currency ORDER BY currency;")
 
 
-def payment_checks(checks, alice, bob):
+def pay_approved(client, username, path, amount, receiver=None):
+    key, body = str(uuid.uuid4()), payment_body(amount, receiver)
+    session = client.approve(username, path, body, key)
+    return session, session.request("POST", path, body=body, key=key)
+
+
+def payment_checks(checks, client, alice, bob):
     checks.section("4. Money movement (between the test users)")
     money_before = total_money()
     alice_id, bob_id = USERS["demo-user"][0], USERS["dev-bob"][0]
@@ -587,6 +657,9 @@ def payment_checks(checks, alice, bob):
     if done in results:
         finish(payee, payee.pay("/v1/transfers", amount, payer_id))
 
+    signature_checks(checks, alice, bob, bob_id)
+    approval_checks(checks, client, alice, bob_id)
+
     checks.status("more than the velocity limit: 429", alice.pay("/v1/transfers", "2000000", bob_id), 429)
     checks.status("someone else's payment: 404, even for its receiver",
                   bob.request("GET", f"/v1/payments/{first.json()['id']}"), 404)
@@ -596,7 +669,7 @@ def payment_checks(checks, alice, bob):
     checks.status("amount as a number: 400", alice.request(
         "POST", "/v1/deposits", body='{"amount": 10, "currency": "USD"}', key=str(uuid.uuid4())), 400)
 
-    checks.section("6. Books (once the ledger has written everything to Postgres)")
+    checks.section("7. Books (once the ledger has written everything to Postgres)")
     for name, session in (("demo-user", alice), ("dev-bob", bob)):
         shown = returned_accounts(session.request("GET", "/v1/balance"))
         checks.that(f"{name}: Postgres agrees with the balances shown", eventually(
@@ -607,6 +680,75 @@ def payment_checks(checks, alice, bob):
         SELECT t.reference_id FROM transactions t JOIN postings p ON p.transaction_id = t.id
         GROUP BY t.id HAVING sum(CASE p.direction WHEN 'DEBIT' THEN p.amount ELSE -p.amount END) <> 0;""").split()
     checks.that("every transaction's debits equal its credits", not unbalanced, unbalanced)
+
+
+def signature_checks(checks, alice, bob, bob_id):
+    """The gateway passes signatures on unchecked, so every refusal here comes from payment-service."""
+    checks.section("5. Signed payments")
+    path, url = "/v1/transfers", GATEWAY + "/v1/transfers"
+    small = json.dumps({"receiverId": bob_id, "amount": "1", "currency": "USD"})
+    large = small.replace('"1"', '"900"')
+    cash, key, before = '{"amount": "1", "currency": "USD"}', str(uuid.uuid4()), usd(alice)
+
+    def digest_of(body):
+        return {"Content-Digest": alice.key.sign_payment(url, body, key)["Content-Digest"]}
+
+    signed = alice.key.sign_payment(url, small, key)
+    for name, args in (
+            ("not signed", {"body": small, "signature": {}}),
+            ("amount changed after signing", {"body": large, "signature": signed | digest_of(large)}),
+            ("signature reused with a new idempotency key",
+             {"body": small, "signature": signed, "key": str(uuid.uuid4())}),
+            ("signed by another user's key", {"body": small, "signature": bob.key.sign_payment(url, small, key)}),
+            ("signed 90 seconds ago", {"body": small, "signature": alice.key.sign_payment(url, small, key, age=90)})):
+        checks.status(f"{name}: 400", alice.request("POST", path, **{"key": key, **args}), 400)
+    checks.status("deposit sent as a withdrawal: 400", alice.request(
+        "POST", "/v1/withdrawals", body=cash, key=key,
+        signature=alice.key.sign_payment(GATEWAY + "/v1/deposits", cash, key)), 400)
+    checks.that("none of them moved money", usd(alice) == before, (usd(alice), before))
+
+    result = finish(alice, alice.request("POST", path, body=small, key=key, signature=signed))
+    checks.that("the original still goes through with that key", result == ("COMPLETED", None), result)
+    saved = psql("payment_db", f"""
+        SELECT s.public_key::json->>'x' FROM payment_signatures s JOIN payments p ON p.id = s.payment_id
+        WHERE p.idempotency_key = '{key}';""")
+    checks.that("the signature is kept with the payment", saved == alice.key.jwk["x"], saved)
+
+
+def approval_checks(checks, client, alice, bob_id):
+    checks.section("6. Approved payments")
+    path, carol_id = "/v1/transfers", USERS["dev-carol"][0]  # her account is closed, so she always stays new
+    small, key = payment_body("1", carol_id), str(uuid.uuid4())
+
+    def needs_approval(name, response):
+        checks.that(name, response.status == 403 and response.json().get("code") == "approval_required",
+                    f"HTTP {response.status} {response.body[:200]}")
+
+    needs_approval("new receiver: 403 approval_required", alice.request("POST", path, body=small, key=key))
+    needs_approval("large amount to a known receiver: 403 approval_required", alice.pay(path, "600000", bob_id))
+
+    cancelled = ApprovalPage(decision="cancel")
+    session = client.answer_page("demo-user", path, small, key, cancelled)
+    checks.that("the page shows the receiver's name and the amount",
+                "Carol Demo" in cancelled.shown[0] and "1.00 USD" in cancelled.shown[0], cancelled.shown[0][-900:])
+    checks.that("cancelled: no token", session is None, "a token")
+
+    corrected = ApprovalPage(passwords=("wrong", None))
+    session = client.answer_page("demo-user", path, small, key, corrected)
+    checks.that("a wrong password approves nothing, the right one does",
+                session and "not correct" in corrected.shown[1], "no second page, or no token")
+
+    needs_approval("approval used with another key: 403",
+                   session.request("POST", path, body=small, key=str(uuid.uuid4())))
+    needs_approval("approval used for another amount: 403",
+                   session.request("POST", path, body=payment_body("2", carol_id), key=key))
+    first = session.request("POST", path, body=small, key=key)
+    again = session.request("POST", path, body=small, key=key)
+    checks.that("the approved payment is accepted, and only once",
+                first.status in (201, 202) and again.status in (201, 202) and first.json()["id"] == again.json()["id"],
+                f"HTTP {first.status} {first.body[:100]}, then HTTP {again.status} {again.body[:100]}")
+    saved = psql("payment_db", f"SELECT approved FROM payments WHERE idempotency_key = '{key}';")
+    checks.that("it is saved as approved", saved == "t", saved)
 
 
 def ledger_out_of_reach(checks, session):
@@ -654,6 +796,7 @@ def main():
     one.add_argument("--user", choices=USERS, default="demo-user")
     one.add_argument("--body", help="JSON to send")
     one.add_argument("--key", help="Idempotency-Key, by default a new one for every request with a body")
+    one.add_argument("--approve", action="store_true", help="approve the payment first, as its user")
     one.set_defaults(run=request)
 
     every = commands.add_parser("check", help="run the live checks")

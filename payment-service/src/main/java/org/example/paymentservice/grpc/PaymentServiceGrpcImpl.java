@@ -6,20 +6,26 @@ import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.example.grpc.common.CurrencyType;
 import org.example.grpc.common.Money;
 import org.example.grpc.payment.*;
 import org.example.grpcauth.GrpcAuthContext;
+import org.example.paymentservice.core.exception.ApprovalRequiredException;
 import org.example.paymentservice.dto.PaymentRequest;
 import org.example.paymentservice.model.Payment;
-import org.example.paymentservice.model.PaymentType;
 import org.example.paymentservice.service.PaymentResultWaiter;
 import org.example.paymentservice.service.PaymentService;
+import org.example.paymentservice.service.approval.PaymentApproval;
+import org.example.paymentservice.signature.InvalidSignatureException;
+import org.example.paymentservice.signature.SignatureVerifier;
+import org.example.paymentservice.signature.SignedPaymentReader;
+import org.example.paymentservice.signature.SignedRequest;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -34,14 +40,13 @@ import java.util.regex.Pattern;
  * gRPC entry point for payments, and the only one.
  *
  * <p>Who pays always comes from the verified token, never from the request, so a caller cannot spend someone else's
- * money.
+ * money. What is paid comes from the request the user signed, so the gateway cannot change it either.
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImplBase {
 
-    /** What fits DECIMAL(19, 4). Refuses exponents, signs and extra decimals instead of rounding money. */
-    private static final Pattern AMOUNT = Pattern.compile("\\d{1,15}(\\.\\d{1,4})?");
     /** Visible ASCII, so a key can't forge log lines. */
     private static final Pattern IDEMPOTENCY_KEY = Pattern.compile("[\\x21-\\x7E]{1,255}");
     private static final Pattern UUID_FORMAT =
@@ -52,26 +57,64 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
 
     private final PaymentService paymentService;
     private final PaymentResultWaiter resultWaiter;
+    private final SignatureVerifier signatureVerifier;
+    private final SignedPaymentReader paymentReader;
+    private final MeterRegistry meterRegistry;
 
     @Value("${app.payments.max-wait}")
     private Duration longestWait;
 
     @Override
-    public void submitTransfer(SubmitTransferRequest request, StreamObserver<SubmitPaymentResponse> responseObserver) {
-        submit(PaymentType.TRANSFER, uuid(request.getReceiverId(), "receiver_id"), request.getIdempotencyKey(),
-                request.getAmount(), request.getMaxWaitMs(), responseObserver);
+    public void submitPayment(SubmitPaymentRequest request, StreamObserver<SubmitPaymentResponse> responseObserver) {
+        // Counted from here: the risk check and the bank use up part of the caller's patience
+        long start = System.nanoTime();
+        SignedRequest signedRequest = signedRequest(request.getSignedRequest());
+
+        if (request.getMaxWaitMs() < 0) {
+            throw invalid("max_wait_ms must not be negative");
+        }
+        if (!IDEMPOTENCY_KEY.matcher(signedRequest.idempotencyKey()).matches()) {
+            throw invalid("Idempotency-Key must be 1 to 255 visible ASCII characters");
+        }
+
+        verifySignature(signedRequest);
+
+        // From here on, everything about the payment comes from what the user signed
+        PaymentRequest paymentRequest = paymentReader.read(signedRequest);
+        boolean approved = PaymentApproval.covers(
+                GrpcAuthContext.requirePrincipal().authorizationDetails(), paymentRequest);
+        Payment payment;
+
+        try {
+            payment = paymentService.processPayment(callerId(), paymentRequest, signedRequest, approved);
+        } catch (ApprovalRequiredException e) {
+            responseObserver.onNext(SubmitPaymentResponse.newBuilder().setApprovalRequired(ApprovalRequired.newBuilder()
+                    .setReason(ApprovalReason.valueOf(e.getReason().name()))).build());
+            responseObserver.onCompleted();
+            return;
+        }
+
+        Duration wait = Duration.ofMillis(request.getMaxWaitMs()).minusNanos(System.nanoTime() - start);
+        payment = resultWaiter.await(payment, shortest(wait, longestWait, timeUntilDeadline()));
+
+        responseObserver.onNext(toResponse(payment));
+        responseObserver.onCompleted();
     }
 
-    @Override
-    public void submitDeposit(SubmitDepositRequest request, StreamObserver<SubmitPaymentResponse> responseObserver) {
-        submit(PaymentType.DEPOSIT, null, request.getIdempotencyKey(), request.getAmount(), request.getMaxWaitMs(),
-                responseObserver);
+    private void verifySignature(SignedRequest request) {
+        try {
+            signatureVerifier.verify(request, GrpcAuthContext.requirePrincipal().keyThumbprint());
+        } catch (InvalidSignatureException e) {
+            // One is a faulty client. Many, from different users, mean that something changes requests on the way.
+            log.warn("SECURITY: refused a payment of user {}: {}", callerId(), e.getMessage());
+            meterRegistry.counter("payments.signature.refused").increment();
+            throw e;
+        }
     }
 
-    @Override
-    public void submitWithdrawal(SubmitWithdrawalRequest request, StreamObserver<SubmitPaymentResponse> responseObserver) {
-        submit(PaymentType.WITHDRAWAL, null, request.getIdempotencyKey(), request.getAmount(), request.getMaxWaitMs(),
-                responseObserver);
+    private static SignedRequest signedRequest(SignedHttpRequest request) {
+        return new SignedRequest(request.getTargetUri(), request.getIdempotencyKey(), request.getBody().toByteArray(),
+                request.getSignatureInput(), request.getSignature(), request.getPublicKey());
     }
 
     @Override
@@ -94,28 +137,6 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
                 .setUpdatedAt(timestamp(updatedAt))
                 .setCreatedAt(timestamp(payment.getCreatedAt()))
                 .build());
-        responseObserver.onCompleted();
-    }
-
-    private void submit(PaymentType type, UUID receiverId, String idempotencyKey, Money money, int maxWaitMs,
-                        StreamObserver<SubmitPaymentResponse> responseObserver) {
-        // Counted from here: the risk check and the bank use up part of the caller's patience
-        long start = System.nanoTime();
-
-        if (maxWaitMs < 0) {
-            throw invalid("max_wait_ms must not be negative");
-        }
-        if (!IDEMPOTENCY_KEY.matcher(idempotencyKey).matches()) {
-            throw invalid("idempotency_key must be 1 to 255 visible ASCII characters");
-        }
-
-        Payment payment = paymentService.processPayment(callerId(),
-                new PaymentRequest(receiverId, idempotencyKey, type, amount(money), currency(money)));
-
-        Duration wait = Duration.ofMillis(maxWaitMs).minusNanos(System.nanoTime() - start);
-        payment = resultWaiter.await(payment, shortest(wait, longestWait, timeUntilDeadline()));
-
-        responseObserver.onNext(toResponse(payment));
         responseObserver.onCompleted();
     }
 
@@ -178,20 +199,6 @@ public class PaymentServiceGrpcImpl extends PaymentServiceGrpc.PaymentServiceImp
             throw invalid(field + " must be a UUID");
         }
         return UUID.fromString(value);
-    }
-
-    private static BigDecimal amount(Money money) {
-        if (!AMOUNT.matcher(money.getAmount()).matches() || new BigDecimal(money.getAmount()).signum() == 0) {
-            throw invalid("amount must be a decimal above zero with at most 4 decimals");
-        }
-        return new BigDecimal(money.getAmount());
-    }
-
-    private static String currency(Money money) {
-        return switch (money.getCurrency()) {
-            case USD, EUR, RON -> money.getCurrency().name();
-            case CURRENCY_TYPE_UNSPECIFIED, UNRECOGNIZED -> throw invalid("currency must be a supported currency");
-        };
     }
 
     private static StatusRuntimeException invalid(String description) {

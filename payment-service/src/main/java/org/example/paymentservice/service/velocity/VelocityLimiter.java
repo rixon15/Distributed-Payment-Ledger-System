@@ -62,12 +62,18 @@ public class VelocityLimiter {
         }
 
         if (request.type() == PaymentType.TRANSFER) {
-            checkReceiver(userId, request, currency, now.minus(limits.newReceiverPeriod()));
+            checkReceiver(userId, request, currency);
         }
     }
 
-    private void checkReceiver(UUID userId, PaymentRequest request, CurrencyType currency, LocalDateTime knownBefore) {
-        if (paymentRepository.hasCompletedTransferBefore(userId, request.receiverId(), knownBefore)) {
+    /** Whether a transfer to them completed long enough ago for the user to have noticed one they didn't make. */
+    public boolean isKnownReceiver(UUID userId, UUID receiverId) {
+        return paymentRepository.hasCompletedTransferBefore(
+                userId, receiverId, LocalDateTime.now().minus(limits.newReceiverPeriod()));
+    }
+
+    private void checkReceiver(UUID userId, PaymentRequest request, CurrencyType currency) {
+        if (isKnownReceiver(userId, request.receiverId())) {
             return;
         }
 

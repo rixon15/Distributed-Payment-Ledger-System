@@ -1,5 +1,6 @@
 package org.example.paymentservice.chaos.kafka;
 
+import org.example.paymentservice.support.SignedRequests;
 import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockExtension;
 import eu.rekawek.toxiproxy.Proxy;
@@ -161,7 +162,7 @@ class KafkaChaosTest {
 
         kafkaProxy.disable();
 
-        paymentService.processPayment(senderId, withdrawalRequest(key));
+        paymentService.processPayment(senderId, withdrawalRequest(key), SignedRequests.any(), true);
 
         awaitPaymentCountByIdempotencyKey(key, 1, WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.WITHDRAWAL, 1);
@@ -186,7 +187,7 @@ class KafkaChaosTest {
 
         kafkaProxy.toxics().latency("kafka-latency", ToxicDirection.DOWNSTREAM, 2000);
 
-        paymentService.processPayment(senderId, withdrawalRequest(key));
+        paymentService.processPayment(senderId, withdrawalRequest(key), SignedRequests.any(), true);
 
         awaitPaymentCountByIdempotencyKey(key, 1, WAIT_TIMEOUT);
         assertOutboxCountBySenderAndType(senderId, PaymentType.WITHDRAWAL, 1);

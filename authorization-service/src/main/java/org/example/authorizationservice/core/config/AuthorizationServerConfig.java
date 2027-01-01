@@ -5,6 +5,7 @@ import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jwt.SignedJWT;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.example.authorizationservice.approval.*;
 import org.jspecify.annotations.Nullable;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -30,8 +31,13 @@ import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeAuthenticationToken;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationException;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationToken;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationCodeRequestAuthenticationValidator;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2AuthorizationConsentAuthenticationProvider;
+import org.springframework.security.oauth2.server.authorization.authentication.OAuth2PushedAuthorizationRequestAuthenticationProvider;
 import org.springframework.security.oauth2.server.authorization.context.AuthorizationServerContextHolder;
+import org.springframework.security.oauth2.server.authorization.web.authentication.OAuth2AccessTokenResponseAuthenticationSuccessHandler;
 import org.springframework.security.oauth2.server.authorization.web.authentication.OAuth2AuthorizationCodeRequestAuthenticationConverter;
 import org.springframework.security.oauth2.server.authorization.web.authentication.OAuth2AuthorizationConsentAuthenticationConverter;
 import org.springframework.security.web.DefaultRedirectStrategy;
@@ -53,18 +59,26 @@ import java.util.List;
 public class AuthorizationServerConfig {
 
     private static final String REQUIRE_PAR_METADATA = "require_pushed_authorization_requests";
+    private static final String APPROVAL_TYPES_METADATA = "authorization_details_types_supported";
 
     @Bean
     @Order(1)
     public SecurityFilterChain authorizationServerSecurityFilterChain(HttpSecurity http,
-                                                                      OAuth2AuthorizationService authorizationService) {
+                                                                      OAuth2AuthorizationService authorizationService,
+                                                                      PaymentApprovalRequestValidator approvalValidator,
+                                                                      PaymentApprovalDecision approvalDecision,
+                                                                      PaymentApprovalTokenResponse approvalTokenResponse) {
         OAuth2AuthorizationServerConfigurer authorizationServerConfigurer = new OAuth2AuthorizationServerConfigurer();
         var endpointsMatcher = authorizationServerConfigurer.getEndpointsMatcher();
+        var tokenResponseHandler = new OAuth2AccessTokenResponseAuthenticationSuccessHandler();
+        tokenResponseHandler.setAccessTokenResponseCustomizer(approvalTokenResponse);
 
         authorizationServerConfigurer
                 .authorizationEndpoint(authorizationEndpoint ->
                         authorizationEndpoint.authorizationRequestConverters(converters ->
                                         converters.addFirst(new RequireParAuthenticationConverter()))
+                                .authenticationProviders(providers -> askToApprovePayments(providers, approvalDecision))
+                                .consentPage(PaymentApprovalPage.PATH)
                                 .authorizationResponseHandler(new Rfc9207AuthorizationResponseHandler())
                                 .errorResponseHandler(new Rfc9207ErrorResponseHandler()))
                 .tokenEndpoint(tokenEndpoint ->
@@ -73,14 +87,18 @@ public class AuthorizationServerConfig {
                                 .authenticationProviders(providers -> providers.replaceAll(provider ->
                                         provider instanceof OAuth2AuthorizationCodeAuthenticationProvider
                                                 ? new DPoPAuthorizationCodeBingindAuthenticationProvider(authorizationService, provider)
-                                                : provider)))
-                .pushedAuthorizationRequestEndpoint(Customizer.withDefaults())
+                                                : provider))
+                                .accessTokenResponseHandler(tokenResponseHandler))
+                .pushedAuthorizationRequestEndpoint(par -> par.authenticationProviders(
+                        providers -> validateApprovalRequests(providers, approvalValidator)))
                 .authorizationServerMetadataEndpoint(metadataEndpoint -> metadataEndpoint.authorizationServerMetadataCustomizer(
                         metadata -> metadata.claim(REQUIRE_PAR_METADATA, true)
+                                .claim(APPROVAL_TYPES_METADATA, List.copyOf(PaymentApproval.TYPES))
                 ))
                 .oidc(oidc -> oidc.providerConfigurationEndpoint(providerConfigurationEndpoint ->
                         providerConfigurationEndpoint.providerConfigurationCustomizer(
                                 metadata -> metadata.claim(REQUIRE_PAR_METADATA, true)
+                                        .claim(APPROVAL_TYPES_METADATA, List.copyOf(PaymentApproval.TYPES))
                         )));
 
         http
@@ -117,6 +135,34 @@ public class AuthorizationServerConfig {
         return http.build();
     }
 
+
+    /**
+     * Always asks, even if the user has approved the same payment before. A client registered with
+     * requireAuthorizationConsent would end up on the same page, which refuses requests without a payment.
+     */
+    private static void askToApprovePayments(List<AuthenticationProvider> providers, PaymentApprovalDecision decision) {
+        for (AuthenticationProvider provider : providers) {
+            if (provider instanceof OAuth2AuthorizationCodeRequestAuthenticationProvider requests) {
+                requests.setAuthorizationConsentRequired(context ->
+                        context.getRegisteredClient().getClientSettings().isRequireAuthorizationConsent()
+                                || context.getAuthorizationRequest().getAdditionalParameters()
+                                .containsKey(PaymentApproval.PARAMETER));
+            }
+            if (provider instanceof OAuth2AuthorizationConsentAuthenticationProvider answers) {
+                answers.setAuthorizationConsentCustomizer(decision);
+            }
+        }
+    }
+
+    private static void validateApprovalRequests(List<AuthenticationProvider> providers,
+                                                 PaymentApprovalRequestValidator validator) {
+        for (AuthenticationProvider provider : providers) {
+            if (provider instanceof OAuth2PushedAuthorizationRequestAuthenticationProvider pushed) {
+                pushed.setAuthenticationValidator(
+                        new OAuth2AuthorizationCodeRequestAuthenticationValidator().andThen(validator));
+            }
+        }
+    }
 
     static final class RequireParAuthenticationConverter implements AuthenticationConverter {
 
@@ -274,6 +320,13 @@ public class AuthorizationServerConfig {
         @Override
         public void onAuthenticationFailure(HttpServletRequest request, HttpServletResponse response,
                                             AuthenticationException exception) throws IOException {
+            if (exception instanceof WrongPasswordException e) {
+                redirectStrategy.sendRedirect(request, response, UriComponentsBuilder
+                        .fromPath(PaymentApprovalPage.PATH).queryParam(OAuth2ParameterNames.STATE, "{state}")
+                        .queryParam(OAuth2ParameterNames.ERROR, "password").encode().buildAndExpand(e.getState()).toUriString());
+                return;
+            }
+
             OAuth2AuthorizationCodeRequestAuthenticationException authorizationCodeRequestAuthenticationException =
                     (OAuth2AuthorizationCodeRequestAuthenticationException) exception;
             OAuth2Error error = authorizationCodeRequestAuthenticationException.getError();
